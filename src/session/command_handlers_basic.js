@@ -2,12 +2,13 @@ import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
 import { Vec3 } from 'vec3';
 import { findSafeSleepBed, isSafeSleepDimension } from '../survival/index.js';
+import { isPiglinWatching, tameNearbyWolf } from '../world_awareness.js';
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 export async function handleBasicCommand(ctx, parsed, { username, reply, parentSignal, chatCtx, say, errorReply }) {
-  const { bot, tasks, router, combat, equipment, home, survival, memory, dashboard, state } = ctx;
+  const { bot, tasks, router, combat, equipment, home, survival, mining, memory, dashboard, state } = ctx;
 
   async function canOpenNearbyChest() {
     if (parentSignal) {
@@ -21,6 +22,9 @@ export async function handleBasicCommand(ctx, parsed, { username, reply, parentS
     }
     if (bot.currentWindow) {
       return { ok: false, error: 'Đang mở một cửa sổ khác, hãy thử lại sau.' };
+    }
+    if (String(bot.game?.dimension ?? '').toLowerCase().includes('nether') && isPiglinWatching(bot, 16)) {
+      return { ok: false, error: 'Quanh đây đang có Piglin nhìn thấy — mở rương lúc này sẽ bị Piglin tấn công!' };
     }
     return { ok: true };
   }
@@ -403,6 +407,63 @@ export async function handleBasicCommand(ctx, parsed, { username, reply, parentS
       } else {
         await say('Mình đang thức sẵn rồi.', { kind: 'final' });
       }
+      return true;
+    }
+
+    case 'shear_sheep': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      if (!mining?.shearNearbySheep) {
+        await say('Chức năng cắt lông cừu chưa sẵn sàng.', { kind: 'error' });
+        return true;
+      }
+      const targetWool = Math.max(1, Math.min(64, Number(parsed.count ?? 6)));
+      let done = false;
+      say(`Đang đi cắt lông cừu lấy khoảng ${targetWool} len.`, { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'cat_long_cuu', reason: 'Lệnh cắt lông cừu' }, async (signal) => {
+        try {
+          const res = await mining.shearNearbySheep(targetWool, signal);
+          done = true;
+          if (res?.ok) {
+            state.lastIntentionalItemGainAt = Date.now();
+            await say(`Đã cắt ${res.shorn} lượt cừu, thu được ${res.woolGained} len (cừu vẫn sống).`, { kind: 'final' });
+          } else {
+            await say('Không cắt được len (thiếu kéo/2 thỏi sắt hoặc chưa thấy cừu có lông gần đây).', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không cắt lông cừu được', onError: errorReply }, parentSignal, reply);
+      return true;
+    }
+
+    case 'tame_wolf': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      let done = false;
+      say('Đang tìm sói hoang quanh đây để thuần hóa.', { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'thuan_hoa_soi', reason: 'Lệnh thuần hóa sói' }, async (signal) => {
+        try {
+          const res = await tameNearbyWolf(bot, {
+            signal,
+            gotoFn: (pos, sig) => ctx.gotoSafe(new goals.GoalNear(pos.x, pos.y, pos.z, 2), sig),
+            log: ctx.logFor?.('survival') ?? (() => {}),
+          });
+          done = true;
+          if (res.ok) {
+            await say(`Đã thuần hóa được chó sói bằng ${res.bonesUsed} xương!`, { kind: 'final' });
+          } else {
+            const msgMap = {
+              NO_BONES: 'Mình chưa có xương (bone) để thuần hóa sói.',
+              MAX_WOLVES: 'Mình đã có tối đa 2 con sói thuần hóa rồi.',
+              NO_WILD_WOLF: 'Không thấy sói hoang nào gần đây.',
+            };
+            await say(msgMap[res.reason] ?? 'Chưa thuần hóa được sói lần này (có thể hết xương).', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không thuần hóa được sói', onError: errorReply }, parentSignal, reply);
       return true;
     }
 

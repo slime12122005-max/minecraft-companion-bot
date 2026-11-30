@@ -1,4 +1,5 @@
 import { FOOD_POINTS, bestPickTier, foodSupply, hasPickaxeTier } from './readiness.js';
+import { getOwnedWolves, isEntityAngryWolf, isEntityTamedWolf, isSheepSheared } from './world_awareness.js';
 
 const RAW_COOKABLES = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'salmon', 'cod', 'potato'];
 const FURNACE_NAMES = ['furnace', 'smoker', 'blast_furnace'];
@@ -198,6 +199,40 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
       description: `Chặt cây gần nhất cách ${nearLogDist}m.`,
       cost: '~15-25s',
       gain: 'gỗ nguyên liệu',
+    });
+  }
+
+  const inOverworld = !String(dimension).toLowerCase().includes('nether') && !String(dimension).toLowerCase().includes('end');
+  const ironIngots = countBy(items, (n) => n === 'iron_ingot');
+  const hasShearsOrIron = items.some((i) => String(i?.name ?? '').toLowerCase() === 'shears') || ironIngots >= 2;
+  const nearWoollySheep = inOverworld && hasShearsOrIron && Object.values(bot.entities ?? {}).some(
+    (e) => e?.position && String(e.name ?? '').toLowerCase() === 'sheep' && !e.isBaby && !isSheepSheared(bot, e) &&
+      Math.hypot(e.position.x - pos.x, e.position.y - pos.y, e.position.z - pos.z) <= 24
+  );
+  if (nearWoollySheep) {
+    options.push({
+      key: 'shear_sheep',
+      category: 'gather',
+      command: 'cắt lông cừu',
+      description: 'Dùng kéo cắt lông cừu quanh đây (ra 1-3 len/con và không giết cừu).',
+      cost: '~8-15s',
+      gain: 'len làm giường',
+    });
+  }
+
+  const boneCount = countBy(items, (n) => n === 'bone');
+  const nearWildWolf = inOverworld && boneCount >= 1 && getOwnedWolves(bot, 64).length < 2 && Object.values(bot.entities ?? {}).some(
+    (e) => e?.position && String(e.name ?? '').toLowerCase() === 'wolf' && !e.isBaby && !isEntityTamedWolf(bot, e) && !isEntityAngryWolf(bot, e) &&
+      Math.hypot(e.position.x - pos.x, e.position.y - pos.y, e.position.z - pos.z) <= 24
+  );
+  if (nearWildWolf) {
+    options.push({
+      key: 'tame_wolf',
+      category: 'coop',
+      command: 'thuần hóa sói',
+      description: `Đang có ${boneCount} xương và sói hoang gần đây.`,
+      cost: '~8s',
+      gain: 'thêm sói hộ tống chiến đấu',
     });
   }
 

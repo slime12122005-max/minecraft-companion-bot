@@ -301,6 +301,11 @@ export const TOOLS = [
           type: 'boolean',
           description: 'Chờ thực thi xong toàn bộ kế hoạch (mặc định true; đặt false để nhận ACCEPTED ngay và theo dõi qua mc_wait_event).',
         },
+        expectedEpoch: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Tùy chọn: chỉ chạy nếu worldEpoch hiện tại khớp giá trị này (từ chối nếu bot vừa chết/đổi chiều).',
+        },
       },
       required: ['steps'],
       additionalProperties: false,
@@ -775,6 +780,7 @@ export function createMcpHandler({
           onDanger: input.onDanger === 'abort_and_notify' ? 'abort_and_notify' : 'pause_and_resume',
           wait: input.wait !== false,
         };
+        if (input.expectedEpoch != null) body.expectedEpoch = Number(input.expectedEpoch);
         return await requestJson('/api/plan', { method: 'POST', body });
       }
 

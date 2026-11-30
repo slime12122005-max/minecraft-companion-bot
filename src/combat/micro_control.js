@@ -2,8 +2,40 @@ import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
 import { Vec3 } from 'vec3';
 import { HAZARD_BLOCKS, RANGED_MOBS } from './threat_assessment.js';
+import { isEntityAngryWolf } from '../world_awareness.js';
 
 const OFF_HAND_SLOT = 45;
+
+export const INCOMING_PROJECTILE_NAMES = new Set([
+  'small_fireball',
+  'fireball',
+  'dragon_fireball',
+  'arrow',
+  'spectral_arrow',
+  'trident',
+  'wither_skull',
+  'shulker_bullet',
+  'llama_spit',
+  'wind_charge',
+  'breeze_wind_charge',
+]);
+
+export const PROTECTED_ALLY_NAMES = new Set([
+  'villager',
+  'wandering_trader',
+  'allay',
+  'iron_golem',
+  'snow_golem',
+  'cat',
+  'wolf',
+  'horse',
+  'donkey',
+  'mule',
+  'camel',
+  'parrot',
+  'fox',
+  'axolotl',
+]);
 
 export function itemName(item) { return item?.name?.toLowerCase() ?? ''; }
 export function isShield(name) { return name === 'shield'; }
@@ -56,14 +88,129 @@ export function wouldKnockCreeperTowardOwner(botPos, creeperPos, ownerPos) {
   return ux * vx + uz * vz > 0;
 }
 
+export function isProtectedCombatAlly(bot, entity, owner = null) {
+  if (!entity || entity === bot?.entity) return false;
+  if (entity.type === 'player') return true;
+  if (owner && (entity === owner || (owner.id != null && entity.id === owner.id) || (owner.username && entity.username === owner.username))) {
+    return true;
+  }
+  const n = itemName(entity);
+  if (!PROTECTED_ALLY_NAMES.has(n)) return false;
+  if (n === 'wolf' && isEntityAngryWolf(bot, entity)) return false;
+  return true;
+}
+
+export function hasProtectedSweepAllyNear(bot, target, owner = null, sweepRadius = 2.4) {
+  if (!target?.position) return false;
+  return Object.values(bot?.entities ?? {}).some((e) => {
+    if (!e || !e.position || e === target || e.isValid === false) return false;
+    if (!isProtectedCombatAlly(bot, e, owner)) return false;
+    return Math.hypot(e.position.x - target.position.x, e.position.y - target.position.y, e.position.z - target.position.z) <= sweepRadius;
+  });
+}
+
+export function hasProtectedInShotLine(bot, target, owner = null, corridorRadius = 1.4) {
+  const pos = bot?.entity?.position;
+  if (!pos || !target?.position) return false;
+  const eyeX = pos.x;
+  const eyeY = pos.y + (bot.entity.eyeHeight ?? 1.62);
+  const eyeZ = pos.z;
+  const endX = target.position.x;
+  const endY = target.position.y + (target.height ?? 1.2) * 0.5;
+  const endZ = target.position.z;
+  const dx = endX - eyeX;
+  const dy = endY - eyeY;
+  const dz = endZ - eyeZ;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  const uz = dz / len;
+
+  return Object.values(bot.entities ?? {}).some((e) => {
+    if (!e || !e.position || e === target || e.isValid === false) return false;
+    if (!isProtectedCombatAlly(bot, e, owner)) return false;
+    const px = e.position.x;
+    const py = e.position.y + (e.height ?? 0.9) * 0.5;
+    const pz = e.position.z;
+    const rx = px - eyeX;
+    const ry = py - eyeY;
+    const rz = pz - eyeZ;
+    const along = Math.max(0, Math.min(len + 6, rx * ux + ry * uy + rz * uz));
+    const cx = eyeX + ux * along;
+    const cy = eyeY + uy * along;
+    const cz = eyeZ + uz * along;
+    return Math.hypot(px - cx, py - cy, pz - cz) <= corridorRadius;
+  });
+}
+
+export function findIncomingProjectiles(bot, { maxDistance = 20, now = Date.now() } = {}) {
+  const pos = bot?.entity?.position;
+  if (!pos) return [];
+  const eyeX = pos.x;
+  const eyeY = pos.y + 1.5;
+  const eyeZ = pos.z;
+
+  return Object.values(bot.entities ?? {})
+    .filter((e) => {
+      if (!e || !e.position || e.isValid === false) return false;
+      if (!INCOMING_PROJECTILE_NAMES.has(itemName(e))) return false;
+      const dist = Math.hypot(e.position.x - eyeX, e.position.y - eyeY, e.position.z - eyeZ);
+      if (dist > maxDistance) return false;
+
+      e._projFirstSeenAt ??= now;
+      const prev = e._projPrevPos;
+      e._projPrevPos = { x: e.position.x, y: e.position.y, z: e.position.z };
+
+      const v = e.velocity;
+      const vMag = v ? Math.abs(v.x ?? 0) + Math.abs(v.y ?? 0) + Math.abs(v.z ?? 0) : 0;
+      if (vMag >= 0.05) {
+        const nextDist = Math.hypot(e.position.x + v.x - eyeX, e.position.y + v.y - eyeY, e.position.z + v.z - eyeZ);
+        return nextDist < dist;
+      }
+      if (prev) {
+        const mx = e.position.x - prev.x;
+        const my = e.position.y - prev.y;
+        const mz = e.position.z - prev.z;
+        if (Math.abs(mx) + Math.abs(my) + Math.abs(mz) >= 0.02) {
+          const nextDist = Math.hypot(e.position.x + mx - eyeX, e.position.y + my - eyeY, e.position.z + mz - eyeZ);
+          return nextDist < dist;
+        }
+      }
+      return dist < 6 && (now - e._projFirstSeenAt) < 900;
+    })
+    .sort((a, b) =>
+      Math.hypot(a.position.x - eyeX, a.position.y - eyeY, a.position.z - eyeZ) -
+      Math.hypot(b.position.x - eyeX, b.position.y - eyeY, b.position.z - eyeZ)
+    );
+}
+
+export function isOnNarrowDropEdge(bot) {
+  const pos = bot?.entity?.position;
+  if (!pos || typeof bot?.blockAt !== 'function') return false;
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  let dropSides = 0;
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    let airDrop = true;
+    for (let dy = -1; dy >= -4; dy--) {
+      const blk = bot.blockAt(new Vec3(bx + dx, by + dy, bz + dz));
+      const bName = itemName(blk);
+      if (!blk || (bName !== 'air' && bName !== 'cave_air' && bName !== 'void_air' && blk.type !== 0 && blk.boundingBox === 'block')) {
+        airDrop = false;
+        break;
+      }
+    }
+    if (airDrop) dropSides++;
+  }
+  return dropSides >= 2;
+}
+
 export function isFriendlyInCursor(bot, target, owner = null) {
   if (typeof bot?.entityAtCursor !== 'function') return false;
   const hit = bot.entityAtCursor(3.5);
   if (!hit || hit === target || (target?.id != null && hit.id === target.id)) return false;
-  if (owner && (hit === owner || (owner.id != null && hit.id === owner.id) || (owner.username && hit.username === owner.username))) {
-    return true;
-  }
-  return hit.type === 'player';
+  return isProtectedCombatAlly(bot, hit, owner);
 }
 
 function resolveAimHeight(entity) {
@@ -147,6 +294,21 @@ export async function attack(ctx, target, { mobCount = ctx._currentMobCount ?? 1
   try {
     await ensureMeleeReady(ctx, { target, mobCount, distance, opponentBlocking });
     if (isFriendlyInCursor(ctx.bot, target, owner)) return;
+
+    const heldIsSword = itemName(ctx.bot.heldItem).endsWith('_sword');
+    const groundedSweep = heldIsSword && ctx.bot.entity?.onGround !== false && !(ctx.bot.getControlState?.('sprint'));
+    if (groundedSweep && hasProtectedSweepAllyNear(ctx.bot, target, owner)) {
+      const axe = ctx._findInventoryItem?.((n) => n.endsWith('_axe'));
+      if (axe && typeof ctx.bot.equip === 'function') {
+        try {
+          await ctx.bot.equip(axe, 'hand');
+          ctx.lastWeaponEquipAt = Date.now();
+        } catch {}
+      } else {
+        return;
+      }
+    }
+
     const finalCooldownMs = getAttackCooldownMs(ctx.bot.heldItem);
     if (now - ctx.lastAttackAt < finalCooldownMs + jitterMs) return;
     if (ctx.bot._client && now - (ctx.lastWeaponEquipAt ?? 0) < Math.min(450, finalCooldownMs * 0.7)) {
@@ -198,8 +360,9 @@ export async function jumpCrit(ctx, target, opts = {}) {
   }
 }
 
-export async function shootBow(ctx, target, bowArg = null) {
+export async function shootBow(ctx, target, bowArg = null, owner = null) {
   if (ctx.isEating?.()) return;
+  if (hasProtectedInShotLine(ctx.bot, target, owner)) return;
   const bow = bowArg ?? ctx._findInventoryItem(isBow);
   if (!bow) return;
   try { await ctx.bot.equip(bow, 'hand'); } catch { return; }
@@ -396,7 +559,7 @@ export async function applyDecision(ctx, decision, threat, owner) {
   const bow = ctx._findInventoryItem(isBow);
   if (action === 'bow' && ctx._canUseBow() && bow && distance > 4 && distance < 24) {
     ctx._lowerShield();
-    await ctx._shootBow(target, bow);
+    await ctx._shootBow(target, bow, owner);
     return;
   }
 

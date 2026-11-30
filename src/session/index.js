@@ -29,6 +29,7 @@ import { WorkScratchpad } from '../scratchpad.js';
 import { attachFabricModCompat } from './fabric_compat.js';
 import { resolveCandidateNames } from '../survival/index.js';
 import { ActionLedger } from '../action_ledger.js';
+import { AnimalSightingsTracker } from '../world_awareness.js';
 
 export function createBotSession(config, { llm, memory, tasks, router, logger = null, createBotFn = createBot, loadPlugins = true, onConnect = null, externalDashboard = null, inboxState = null, sessionId = null } = {}) {
   const logFor = (tag) => (logger ? logger.scoped(tag) : (...a) => console.log(`[${tag}]`, ...a));
@@ -61,6 +62,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
 
   const state = {
     sessionId: sessionId ? String(sessionId) : `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    worldEpoch: 1,
     connected: false,
     disconnected: false,
     aiPaused: false,
@@ -83,6 +85,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
   const stateMachine = new BotStateMachine();
   const watchdog = new HealthWatchdog();
   const actionLedger = new ActionLedger();
+  const sightings = new AnimalSightingsTracker();
   const isTemporarilyNeeded = (itemName) => {
     const activeTask = tasks?.active?.task;
     if (!activeTask) return false;
@@ -121,6 +124,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     log: logFor('work'),
     memory,
     crafting,
+    sightings,
     ensurePickaxe: (tier, sig) => survival.ensurePickaxe(tier, sig),
     isPaused: isWorkPaused,
     isInterrupted: isWorkInterrupted,
@@ -224,6 +228,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     stateMachine,
     watchdog,
     actionLedger,
+    sightings,
     fabricCompat,
     externalDashboard,
     dashboard: null,

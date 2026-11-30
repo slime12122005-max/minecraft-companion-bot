@@ -4,12 +4,13 @@ import { Vec3 } from 'vec3';
 import {
   FUEL_VALUES,
   SMELT_OUTPUT_TO_INPUT,
+  planBatchCraftDependencies,
   planCraftDependencies,
   resolveCraftName,
   resolveSmeltInputs,
 } from './crafting_recipes.js';
 
-export { resolveCraftName, resolveSmeltInputs, planCraftDependencies };
+export { resolveCraftName, resolveSmeltInputs, planCraftDependencies, planBatchCraftDependencies };
 
 const REPLACEABLE_NAMES = new Set([
   'air', 'cave_air', 'void_air',
@@ -672,6 +673,18 @@ export class CraftManager {
     } finally {
       try { furnace.close?.(); } catch {}
     }
+  }
+
+  async craftBatch(requests = [], signal = null) {
+    const items = this.bot.inventory?.items?.() ?? [];
+    const plan = planBatchCraftDependencies(requests, items);
+    const results = [];
+    for (const req of plan.targets) {
+      if (signal?.aborted) throw new Error('Đã hủy');
+      const res = await this.craftItem(req.item, req.count, signal);
+      results.push(res);
+    }
+    return { ok: true, plan, crafted: results };
   }
 }
 

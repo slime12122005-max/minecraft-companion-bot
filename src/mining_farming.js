@@ -4,6 +4,7 @@ import { Vec3 } from 'vec3';
 import { hasPickaxeTier, requiredPickTier } from './readiness.js';
 import { ensureAndEquipToolForBlock, ensureTorchAvailable, findBestToolInInventory, getToolTierRank, pickCraftableToolName } from './survival/tool_helper.js';
 import { raceTimeout } from './survival/constants.js';
+import { isSheepSheared } from './world_awareness.js';
 
 const RARE_ORES = ['diamond_ore', 'deepslate_diamond_ore', 'emerald_ore', 'deepslate_emerald_ore', 'ancient_debris'];
 const CROP_MATURE_AGE = {
@@ -64,6 +65,7 @@ export class MiningFarmingManager {
       setShelterHold = null,
       memory = null,
       crafting = null,
+      sightings = null,
       digTimeoutMs = null,
       seedWaitMs = 350,
     } = {}
@@ -79,6 +81,7 @@ export class MiningFarmingManager {
     this.seedWaitMs = seedWaitMs;
     this.memory = memory;
     this.crafting = crafting;
+    this.sightings = sightings;
     this.reportedOres = new Map();
     this.lastOreScanAt = 0;
   }
@@ -894,7 +897,23 @@ export class MiningFarmingManager {
     const waitMs = this.seedWaitMs === 0 ? 10 : 650;
 
     for (let k = 0; k < maxKills; k++) {
-      const target = this.findNearestFoodAnimal(maxDistance);
+      let target = this.findNearestFoodAnimal(maxDistance);
+      if (!target && this.sightings && this.bot.entity?.position) {
+        const dim = String(this.bot.game?.dimension ?? 'overworld');
+        for (const kind of ['cow', 'pig', 'sheep', 'chicken', 'rabbit']) {
+          const flock = this.sightings.findNearest(kind, this.bot.entity.position, dim, { maxDistance: 96 });
+          if (flock) {
+            try {
+              await this._gotoSafe(new goals.GoalNear(flock.x, flock.y, flock.z, 6), signal);
+              target = this.findNearestFoodAnimal(maxDistance);
+              if (!target) this.sightings.forgetNear(kind, flock, 24);
+            } catch (err) {
+              if (signal?.aborted) throw err;
+            }
+            if (target) break;
+          }
+        }
+      }
       if (!target) break;
       lastName = target.name;
       let lastPos = target.position;
@@ -954,6 +973,109 @@ export class MiningFarmingManager {
 
     if (kills > 0) this.log(`🥩 Đã săn ${kills} con ${lastName} lấy thịt.`);
     return { hunted: lastName, kills };
+  }
+
+  async shearNearbySheep(targetWool = 3, signal = null, { maxDistance = 32 } = {}) {
+    const countWool = () =>
+      (this.bot.inventory?.items?.() ?? []).reduce(
+        (sum, i) => (String(i?.name ?? '').toLowerCase().endsWith('_wool') ? sum + (i.count ?? 1) : sum),
+        0
+      );
+    const startWool = countWool();
+    const goalWool = startWool + Math.max(1, Number(targetWool ?? 3));
+
+    const findShears = () =>
+      (this.bot.inventory?.items?.() ?? []).find((i) => String(i?.name ?? '').toLowerCase() === 'shears') ?? null;
+
+    if (!findShears() && this.crafting?.craftItem) {
+      const ironCount = (this.bot.inventory?.items?.() ?? []).reduce(
+        (sum, i) => (String(i?.name ?? '').toLowerCase() === 'iron_ingot' ? sum + (i.count ?? 1) : sum),
+        0
+      );
+      if (ironCount >= 2) {
+        await this.crafting.craftItem('shears', 1, signal).catch(() => {});
+      }
+    }
+    const shears = findShears();
+    if (!shears) {
+      return { ok: false, reason: 'NO_SHEARS', shorn: 0, woolGained: 0 };
+    }
+
+    const findWoollySheep = () => {
+      const pos = this.bot.entity?.position;
+      if (!pos) return null;
+      return Object.values(this.bot.entities ?? {})
+        .filter((e) => {
+          if (!e?.position || e.isValid === false) return false;
+          if (String(e.name ?? '').toLowerCase() !== 'sheep') return false;
+          if (e.isBaby || e.metadata?.[16] === true) return false;
+          if (isSheepSheared(this.bot, e)) return false;
+          return pos.distanceTo(e.position) <= maxDistance;
+        })
+        .sort((a, b) => pos.distanceTo(a.position) - pos.distanceTo(b.position))[0] ?? null;
+    };
+
+    let sheep = findWoollySheep();
+    if (!sheep && this.sightings && this.bot.entity?.position) {
+      const flock = this.sightings.findNearest(
+        'sheep',
+        this.bot.entity.position,
+        String(this.bot.game?.dimension ?? 'overworld'),
+        { maxDistance: 96, requireWoolly: true }
+      );
+      if (flock) {
+        try {
+          await this._gotoSafe(new goals.GoalNear(flock.x, flock.y, flock.z, 6), signal);
+          sheep = findWoollySheep();
+          if (!sheep) this.sightings.forgetNear('sheep', flock, 24);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+      }
+    }
+
+    if (!sheep) {
+      return { ok: false, reason: 'NO_WOOLLY_SHEEP', shorn: 0, woolGained: 0 };
+    }
+
+    let shorn = 0;
+    const waitMs = this.seedWaitMs === 0 ? 10 : 250;
+    for (let n = 0; n < 8 && countWool() < goalWool; n++) {
+      if (signal?.aborted) throw new Error('Đã hủy');
+      const target = findWoollySheep();
+      if (!target) break;
+
+      if (this.bot.entity?.position && this.bot.entity.position.distanceTo(target.position) > 2.8) {
+        await this._gotoSafe(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2), signal);
+      }
+      const curShears = findShears();
+      if (!curShears) break;
+      if (typeof this.bot.equip === 'function') {
+        try { await this.bot.equip(curShears, 'hand'); } catch {}
+      }
+      if (typeof this.bot.lookAt === 'function') {
+        try { await this.bot.lookAt(target.position.offset(0, 0.8, 0), true); } catch {}
+      }
+      if (typeof this.bot.useOn === 'function') this.bot.useOn(target);
+      else if (typeof this.bot.activateEntity === 'function') this.bot.activateEntity(target);
+      shorn += 1;
+      await sleep(waitMs);
+
+      if (this.bot.pathfinder?.goto && target.position) {
+        for (const drop of Object.values(this.bot.entities ?? {})) {
+          if (!drop?.position || (drop.name !== 'item' && drop.displayName !== 'Item')) continue;
+          const droppedName = String(drop.getDroppedItem?.()?.name ?? '').toLowerCase();
+          if (droppedName && !droppedName.endsWith('_wool')) continue;
+          if (drop.position.distanceTo(target.position) <= 5) {
+            try { await this._gotoSafe(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.6), signal); } catch {}
+          }
+        }
+      }
+    }
+
+    const woolGained = Math.max(0, countWool() - startWool);
+    if (shorn > 0) this.log(`✂️ Đã cắt ${shorn} lượt cừu (+${woolGained} len).`);
+    return { ok: shorn > 0 || woolGained > 0, shorn, woolGained };
   }
 
   async forageFood(signal = null, { includeLeaves = true } = {}) {

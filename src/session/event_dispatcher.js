@@ -5,6 +5,12 @@ import { configureMovements, formatError } from './task_helpers.js';
 import { explainConnectionIssue, formatMinecraftReason } from './lan_discovery.js';
 import { findSafeSleepBed, isSafeSleepDimension } from '../survival/index.js';
 import { TASK_TIERS } from '../tasks.js';
+import {
+  attachGhostBlockResync,
+  installSafeDoorNavigation,
+  scanSculkDanger,
+  setWolvesSitting,
+} from '../world_awareness.js';
 
 export function bindSessionEvents(ctx) {
   const {
@@ -29,6 +35,8 @@ export function bindSessionEvents(ctx) {
   let disposed = false;
   let recoveryTimer = null;
   let lastSpawnDimension = null;
+  const ghostResync = attachGhostBlockResync(bot, { log: logFor('sync') });
+  const doorNav = installSafeDoorNavigation(bot);
 
   const onFirstSpawn = () => {
     if (disposed) return;
@@ -70,9 +78,13 @@ export function bindSessionEvents(ctx) {
     state.idleGoalActive = false;
     watchdog?.resetStuck?.();
     if (dimChanged) {
+      state.worldEpoch = (state.worldEpoch || 1) + 1;
       watchdog?.resetLoop?.();
       combat.shelterHoldPos = null;
       bot.pathfinder?.setGoal?.(null);
+      if (curDim.includes('nether') || curDim.includes('end')) {
+        setWolvesSitting(bot, true).catch(() => {});
+      }
       logFor('bot')(`🌌 Đã chuyển chiều không gian sang ${curDim}`);
     }
     ctx.pushInbox?.({
@@ -114,6 +126,7 @@ export function bindSessionEvents(ctx) {
 
   const onDeath = () => {
     if (disposed) return;
+    state.worldEpoch = (state.worldEpoch || 1) + 1;
     stateMachine.transition(SESSION_STATES.DEAD, 'Bot đã chết');
     survival.recordDeath(bot.entity, bot.game?.dimension);
     ctx.pushInbox?.({
@@ -279,6 +292,8 @@ export function bindSessionEvents(ctx) {
   let lastStuckStageHandled = 0;
   let lastStuckAlertAt = 0;
   let lastLowFoodAlertAt = 0;
+  let lastSculkAlertAt = 0;
+  let sculkSneakActive = false;
   const lastLowDurAlertAt = new Map();
 
   const loop = setInterval(async () => {
@@ -659,6 +674,30 @@ export function bindSessionEvents(ctx) {
             health: bot.health ?? 20,
           });
         }
+        ctx.sightings?.record?.(bot, now);
+        const sculk = scanSculkDanger(bot, { radius: 16 });
+        if (sculk.shouldSneak && !combat.busy && !bot.entity?.isInWater && !bot.entity?.isInLava && !bot.isSleeping) {
+          if (!sculkSneakActive && typeof bot.setControlState === 'function') {
+            sculkSneakActive = true;
+            try { bot.setControlState('sneak', true); } catch {}
+          }
+          if (now - lastSculkAlertAt >= 300000) {
+            lastSculkAlertAt = now;
+            ctx.pushInbox?.({
+              kind: 'alert',
+              alertType: 'sculk_danger',
+              role: 'SYSTEM',
+              severity: 'medium',
+              username: bot.username,
+              message: `Phát hiện ${sculk.shriekers} sculk shrieker trong vùng nghe (${sculk.nearestShriekerDist ?? '?'}m), đang đi rón rén tránh gọi Warden.`,
+            });
+          }
+        } else if (sculkSneakActive) {
+          sculkSneakActive = false;
+          if (typeof bot.setControlState === 'function') {
+            try { bot.setControlState('sneak', false); } catch {}
+          }
+        }
         if (!combat.busy && !tasks.active) {
           if (!ctx.companion?.enabledIdle && !bot.pathfinder?.isMoving?.()) {
             survival.pickupNearbyItem({ stayPut: state.stayPut });
@@ -748,6 +787,12 @@ export function bindSessionEvents(ctx) {
     detach('error', onError);
     detach('kicked', onKicked);
     combat.stop();
+    ghostResync?.detach?.();
+    doorNav?.detach?.();
+    if (sculkSneakActive && typeof bot.setControlState === 'function') {
+      try { bot.setControlState('sneak', false); } catch {}
+      sculkSneakActive = false;
+    }
     ctx.fabricCompat?.detach?.();
     survival.stopUnstuck?.();
     ctx.companion?.dispose?.();

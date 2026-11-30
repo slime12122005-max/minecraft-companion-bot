@@ -137,6 +137,7 @@ export function createDashboardBridge(ctx) {
 
     return {
       sessionId: state.sessionId,
+      worldEpoch: state.worldEpoch ?? 1,
       username: bot.username,
       connected: state.connected,
       aiPaused: Boolean(state.aiPaused),
@@ -519,8 +520,19 @@ export function createDashboardBridge(ctx) {
     return { ok: Boolean(res?.ok), macro: name, ...res };
   }
 
-  async function onPlanExecute({ goal = '', steps = [], onDanger = 'pause_and_resume', wait = true, resumingRecovery = false } = {}) {
+  async function onPlanExecute({ goal = '', steps = [], onDanger = 'pause_and_resume', wait = true, resumingRecovery = false, expectedEpoch = null } = {}) {
     state.lastApiActionAt = Date.now();
+    const curEpoch = state.worldEpoch ?? 1;
+    if (expectedEpoch != null && Number(expectedEpoch) !== curEpoch) {
+      return {
+        ok: false,
+        status: 409,
+        reason: 'STALE_EPOCH',
+        error: `Trạng thái thế giới đã đổi trước khi chạy kế hoạch (expectedEpoch=${expectedEpoch}, currentEpoch=${curEpoch})`,
+        expectedEpoch: Number(expectedEpoch),
+        currentEpoch: curEpoch,
+      };
+    }
     if (!Array.isArray(steps) || steps.length === 0 || steps.length > 10) {
       return { ok: false, status: 400, error: 'steps must be an array with 1..10 items' };
     }
@@ -542,6 +554,7 @@ export function createDashboardBridge(ctx) {
       steps,
       resumingRecovery: Boolean(resumingRecovery),
     });
+    const startEpoch = state.worldEpoch ?? 1;
     const run = tasks.run(
       { name: `plan_${planId}`, reason: cleanGoal || 'Kế hoạch Antigravity' },
       async (signal) => {
@@ -556,6 +569,11 @@ export function createDashboardBridge(ctx) {
         };
         try {
           for (let i = 0; i < steps.length; i++) {
+            if ((state.worldEpoch ?? 1) !== startEpoch) {
+              const epochRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: 'EPOCH_CHANGED', completedSteps };
+              ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} dừng vì đổi chiều/chết`, ...epochRes });
+              return epochRes;
+            }
             if (signal.aborted) {
               const abortedRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: 'ABORTED', completedSteps };
               ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} bị hủy`, ...abortedRes });

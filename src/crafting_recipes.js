@@ -367,3 +367,143 @@ export function planCraftDependencies(targetName, count = 1, inventoryItems = []
   ensure(resolved, Math.max(1, count));
   return steps;
 }
+
+const SMELT_FUEL_ITEMS_PER_UNIT = {
+  coal: 8,
+  charcoal: 8,
+  oak_planks: 1.5,
+  spruce_planks: 1.5,
+  birch_planks: 1.5,
+  jungle_planks: 1.5,
+  acacia_planks: 1.5,
+  dark_oak_planks: 1.5,
+  oak_log: 1.5,
+  stick: 0.5,
+};
+
+/**
+ * Computes a combined, deduplicated dependency plan across multiple requested outputs
+ * while sharing virtual inventory, planks, sticks, crafting_table, furnace, and fuel.
+ */
+export function planBatchCraftDependencies(requests = [], inventoryItems = []) {
+  const list = Array.isArray(requests) ? requests : [];
+  const have = new Map();
+  for (const item of inventoryItems ?? []) {
+    if (!item?.name) continue;
+    const key = String(item.name).toLowerCase();
+    have.set(key, (have.get(key) ?? 0) + (item.count ?? 1));
+  }
+
+  const preferredPlank = selectBestPlankVariant(inventoryItems);
+  const resolvePlankRecipe = (plankName) => {
+    const sources = PLANK_SOURCES.get(plankName) ?? ['oak_log'];
+    const bestLog = sources.find(src => (have.get(src) ?? 0) > 0) ?? sources[0];
+    return {
+      yields: plankYieldForLog(bestLog),
+      table: false,
+      ingredients: { [bestLog]: 1 },
+    };
+  };
+
+  let hasTable = (have.get('crafting_table') ?? 0) > 0;
+  let hasFurnace = (have.get('furnace') ?? 0) > 0;
+  const rawSteps = [];
+  const visiting = new Set();
+
+  function ensure(item, qty) {
+    if (qty <= 0) return;
+    const avail = have.get(item) ?? 0;
+    const take = Math.min(avail, qty);
+    if (take > 0) have.set(item, avail - take);
+    const missing = qty - take;
+    if (missing <= 0) return;
+
+    if (visiting.has(item)) {
+      rawSteps.push({ action: 'missing', item, count: missing });
+      return;
+    }
+    visiting.add(item);
+
+    const baseRecipe = item.endsWith('_planks') && PLANK_SOURCES.has(item)
+      ? resolvePlankRecipe(item)
+      : STANDARD_RECIPES[item];
+    const recipe = baseRecipe && baseRecipe.ingredients?.oak_planks && item !== 'oak_planks'
+      ? {
+          ...baseRecipe,
+          ingredients: Object.fromEntries(
+            Object.entries(baseRecipe.ingredients).map(([k, v]) => [k === 'oak_planks' ? preferredPlank : k, v])
+          ),
+        }
+      : baseRecipe;
+
+    if (recipe) {
+      const batches = Math.ceil(missing / recipe.yields);
+      if (recipe.table && !hasTable) {
+        ensure('crafting_table', 1);
+        hasTable = true;
+      }
+      for (const [ing, amt] of Object.entries(recipe.ingredients)) {
+        ensure(ing, amt * batches);
+      }
+      const produced = batches * recipe.yields;
+      rawSteps.push({ action: 'craft', item, count: produced });
+      const leftover = produced - missing;
+      if (leftover > 0) have.set(item, (have.get(item) ?? 0) + leftover);
+    } else if (SMELT_OUTPUT_TO_INPUT[item]) {
+      const rule = SMELT_OUTPUT_TO_INPUT[item];
+      if (!hasFurnace) {
+        ensure('furnace', 1);
+        hasFurnace = true;
+      }
+      const inputItem = rule.inputs.find(n => (have.get(n) ?? 0) > 0) ?? rule.inputs[0];
+      ensure(inputItem, missing);
+      rawSteps.push({ action: 'smelt', item, input: inputItem, count: missing });
+    } else {
+      rawSteps.push({ action: 'missing', item, count: missing });
+    }
+
+    visiting.delete(item);
+  }
+
+  const normalizedTargets = [];
+  for (const req of list) {
+    if (!req?.target) continue;
+    const count = Math.max(1, Number(req.count ?? 1));
+    const resolved = resolveCraftName(req.target, null, inventoryItems) ?? String(req.target).toLowerCase();
+    normalizedTargets.push({ item: resolved, count });
+    ensure(resolved, count);
+  }
+
+  // Merge adjacent/compatible missing/smelt steps cleanly while preserving dependency order
+  const merged = [];
+  const missingTotals = new Map();
+  let totalSmeltItems = 0;
+
+  for (const step of rawSteps) {
+    if (step.action === 'missing') {
+      missingTotals.set(step.item, (missingTotals.get(step.item) ?? 0) + step.count);
+      continue;
+    }
+    if (step.action === 'smelt') {
+      totalSmeltItems += step.count;
+      const existing = merged.find((s) => s.action === 'smelt' && s.item === step.item && s.input === step.input);
+      if (existing) {
+        existing.count += step.count;
+        continue;
+      }
+    }
+    merged.push({ ...step });
+  }
+
+  const missingSteps = [...missingTotals.entries()].map(([item, count]) => ({ action: 'missing', item, count }));
+  const steps = [...missingSteps, ...merged];
+  const coalNeeded = totalSmeltItems > 0 ? Math.ceil(totalSmeltItems / SMELT_FUEL_ITEMS_PER_UNIT.coal) : 0;
+
+  return {
+    targets: normalizedTargets,
+    steps,
+    missing: missingSteps,
+    totalSmeltItems,
+    coalNeeded,
+  };
+}

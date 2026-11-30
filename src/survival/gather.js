@@ -5,6 +5,7 @@ import { bestPickTier, hasPickaxeTier, PICK_TIERS, requiredPickTier, PICK_ITEM_B
 import { resolveCraftName, STANDARD_RECIPES } from '../crafting_recipes.js';
 import { isTreeLogName, posKey, raceTimeout, resolveCandidateNames, sleep } from './constants.js';
 import { ensureAndEquipToolForBlock, ensureTorchAvailable, pickCraftableToolName } from './tool_helper.js';
+import { isGoldGuardedBlock, isPiglinWatching } from '../world_awareness.js';
 
 const BLOCK_DROP_EQUIVALENTS = {
   stone: ['cobblestone'],
@@ -898,6 +899,12 @@ export async function gather(ctx, targetText, count = 16, signal = null, { isPau
 
       const block = ctx.bot.blockAt(blockPos);
       if (!block || block.type === 0) {
+        skipped.add(posKey(blockPos));
+        continue;
+      }
+
+      if (ctx._isNether?.() && isGoldGuardedBlock(block.name) && isPiglinWatching(ctx.bot, 16)) {
+        ctx.log('🐷 Bỏ qua quặng vàng vì có Piglin đang nhìn (tránh bị hội đồng).');
         skipped.add(posKey(blockPos));
         continue;
       }

@@ -1,5 +1,6 @@
 import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
+import { Vec3 } from 'vec3';
 import { raceTimeout } from './constants.js';
 
 const FALLING_SUFFOCATION_BLOCKS = new Set(['sand', 'red_sand', 'gravel']);
@@ -182,6 +183,76 @@ export async function performUnstuckStep(ctx, {
   };
 }
 
+const WATER_FILL_BLOCKS = new Set(['dirt', 'cobblestone', 'cobbled_deepslate', 'netherrack', 'stone']);
+const WATER_TRAP_WINDOW_MS = 10 * 60000;
+
+export async function recordWaterTrap(ctx, pos, now = Date.now()) {
+  const bot = ctx?.bot;
+  if (!bot || !pos) return null;
+  const cx = Math.floor(pos.x);
+  const cy = Math.floor(pos.y);
+  const cz = Math.floor(pos.z);
+  const traps = (ctx.waterTraps ??= new Map());
+
+  for (const [k, t] of traps.entries()) {
+    if (now - t.lastAt > WATER_TRAP_WINDOW_MS) traps.delete(k);
+  }
+
+  let trap = null;
+  for (const entry of traps.values()) {
+    if (Math.abs(entry.x - cx) <= 1 && Math.abs(entry.z - cz) <= 1 && Math.abs(entry.y - cy) <= 2) {
+      trap = entry;
+      break;
+    }
+  }
+
+  if (trap) {
+    if (now - trap.lastAt >= 12000) {
+      trap.count += 1;
+      trap.lastAt = now;
+      trap.y = Math.min(trap.y, cy);
+    }
+  } else {
+    trap = { x: cx, y: cy, z: cz, count: 1, firstAt: now, lastAt: now, filled: false, repathedAt: 0 };
+    traps.set(`${cx},${cy},${cz}`, trap);
+  }
+
+  if (trap.count >= 2) {
+    const keepList = (bot._waterKeepOut ??= []).filter((e) => e.until > now);
+    if (!keepList.some((e) => e.cells.has(`${trap.x},${trap.y},${trap.z}`))) {
+      const cells = new Set();
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dy = -1; dy <= 2; dy++) {
+            cells.add(`${trap.x + dx},${trap.y + dy},${trap.z + dz}`);
+          }
+        }
+      }
+      keepList.push({ cells, until: now + WATER_TRAP_WINDOW_MS });
+      bot._waterKeepOut = keepList;
+    }
+    if (!trap.repathedAt || now - trap.repathedAt >= 12000) {
+      trap.repathedAt = now;
+      try { bot.pathfinder?.setGoal?.(null); } catch {}
+    }
+    if (!trap.filled && typeof bot.placeBlock === 'function' && typeof bot.blockAt === 'function') {
+      const fillItem = (bot.inventory?.items?.() ?? []).find((i) => WATER_FILL_BLOCKS.has(String(i?.name ?? '').toLowerCase()));
+      const below = bot.blockAt(new Vec3(trap.x, trap.y - 1, trap.z));
+      const atTrap = bot.blockAt(new Vec3(trap.x, trap.y, trap.z));
+      if (fillItem && below?.boundingBox === 'block' && String(atTrap?.name ?? '').toLowerCase().includes('water')) {
+        try {
+          if (typeof bot.equip === 'function') await bot.equip(fillItem, 'hand');
+          await bot.placeBlock(below, new Vec3(0, 1, 0));
+          trap.filled = true;
+          ctx.log?.(`🪣 Đã lấp hố nước kẹt lặp lại tại ${trap.x}, ${trap.y}, ${trap.z}`);
+        } catch {}
+      }
+    }
+  }
+
+  return trap;
+}
+
 export async function handleHazards(ctx) {
   const entity = ctx.bot.entity;
   if (!entity?.position) return false;
@@ -192,6 +263,10 @@ export async function handleHazards(ctx) {
   const onFire = ctx._isOnFire();
   const oxygen = ctx.bot.oxygenLevel;
   const drowning = typeof oxygen === 'number' && oxygen <= 10;
+
+  if (drowning || entity.isInWater) {
+    await recordWaterTrap(ctx, entity.position, now);
+  }
 
   // 1. Drowning or stuck in lava -> swim / jump up
   if (drowning || inLava) {

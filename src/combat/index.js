@@ -1,4 +1,5 @@
 import { estimateCombatExchange } from '../llm.js';
+import { isHoglinPacified } from '../world_awareness.js';
 import {
   evaluateThreatScore,
   isHostileThreat,
@@ -13,10 +14,12 @@ import {
   attack,
   emergencyWater,
   face,
+  findIncomingProjectiles,
   fleeFrom,
   isArrow,
   isBow,
   isCreeperIgnited,
+  isOnNarrowDropEdge,
   isSafeEscapeSpot,
   isShield,
   itemName,
@@ -86,6 +89,8 @@ export class CombatController {
     this.lastAttackAt = 0;
     this.lastWeaponEquipAt = 0;
     this.creeperShieldUntil = 0;
+    this.projectileShieldUntil = 0;
+    this._projectileSneakActive = false;
     this.shieldActive = false;
     this.bowCharging = false;
     this.retreatGoal = null;
@@ -134,7 +139,12 @@ export class CombatController {
     this.lastRetreatAt = 0;
     this.pendingWaterPickupAt = 0;
     this.shelterHoldPos = null;
+    this.projectileShieldUntil = 0;
     this._lowerShield();
+    if (this._projectileSneakActive) {
+      this._projectileSneakActive = false;
+      try { if (typeof this.bot.setControlState === 'function') this.bot.setControlState('sneak', false); } catch {}
+    }
     if (this.bowCharging) {
       this.bowCharging = false;
       try { if (typeof this.bot.deactivateItem === 'function') this.bot.deactivateItem(); } catch {}
@@ -167,8 +177,12 @@ export class CombatController {
       await this._pickupEmergencyWater();
     }
 
-    if (this.shieldActive && now >= this.creeperShieldUntil) {
+    if (this.shieldActive && now >= this.creeperShieldUntil && now >= this.projectileShieldUntil) {
       this._lowerShield();
+    }
+    if (this._projectileSneakActive && now >= this.projectileShieldUntil) {
+      this._projectileSneakActive = false;
+      try { if (typeof this.bot.setControlState === 'function') this.bot.setControlState('sneak', false); } catch {}
     }
 
     const owner = state?.owner ? this._ownerEntity(state.owner) : null;
@@ -180,6 +194,21 @@ export class CombatController {
     }
 
     const nearby = this._nearbyMobs(owner);
+    const incomingProj = this._hasShield() ? findIncomingProjectiles(this.bot, { now }) : [];
+    const hasCloseMelee = nearby.some((m) => m.distance <= 3.5);
+    const hasCloseCreeper = nearby.some((m) => m.name.toLowerCase().includes('creeper') && m.distance < 4.5);
+    if (incomingProj.length > 0 && !hasCloseMelee && !hasCloseCreeper && !this.isEating?.()) {
+      this._setBusy(true);
+      this.projectileShieldUntil = now + 550;
+      if (isOnNarrowDropEdge(this.bot) && typeof this.bot.setControlState === 'function') {
+        this._projectileSneakActive = true;
+        try { this.bot.setControlState('sneak', true); } catch {}
+      }
+      await this._face(incomingProj[0]);
+      await this._raiseShield();
+      return;
+    }
+
     if (nearby.length === 0) {
       if (this.busy && Date.now() - this.lastRetreatAt < 6000) {
         const bufferMobs = this._nearbyMobs(owner, this.config.radius + 6);
@@ -374,7 +403,12 @@ export class CombatController {
     const pos = this.bot.entity?.position;
     if (!pos) return [];
     return Object.values(this.bot.entities ?? {})
-      .filter(e => this._isHostileThreat(e, owner) && pos.distanceTo(e.position) <= radius && this._isReachableThreat(e, owner))
+      .filter(e =>
+        this._isHostileThreat(e, owner) &&
+        !isHoglinPacified(this.bot, e) &&
+        pos.distanceTo(e.position) <= radius &&
+        this._isReachableThreat(e, owner)
+      )
       .map(e => ({ id: e.id, name: e.name ?? '', type: e.type, distance: pos.distanceTo(e.position), position: e.position, entity: e }))
       .sort((a, b) => a.distance - b.distance);
   }
@@ -402,7 +436,7 @@ export class CombatController {
   _lowerShield() { return lowerShield(this); }
   _attack(target, opts) { return attack(this, target, opts); }
   _jumpCrit(target, opts) { return jumpCrit(this, target, opts); }
-  _shootBow(target, bowArg) { return shootBow(this, target, bowArg); }
+  _shootBow(target, bowArg, owner = null) { return shootBow(this, target, bowArg, owner); }
   _moveClose(target) { return moveClose(this, target); }
   _moveTo(entity, range) { return moveTo(this, entity, range); }
   _isSafeEscapeSpot(point) { return isSafeEscapeSpot(this, point); }

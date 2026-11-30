@@ -130,6 +130,7 @@ export function createTaskHelpers(ctx) {
 
   async function gotoSafe(goal, signal, { maxCombatRetries = null, resumeCooldownMs = 0 } = {}) {
     let combatRetries = 0;
+    let retriedThinkTimeout = false;
     while (!signal?.aborted) {
       let waitedForCombat = false;
       while ((combat.busy || tasks.paused || survival.busy) && !signal?.aborted) {
@@ -154,6 +155,11 @@ export function createTaskHelpers(ctx) {
           throw Object.assign(new Error('quanh đó vẫn còn quái nguy hiểm'), { name: 'CombatBlocked' });
         }
       }
+      const startPos = bot.entity?.position;
+      const hasGoalCoords = goal && Number.isFinite(goal.x) && Number.isFinite(goal.z);
+      const startDist = (startPos && hasGoalCoords)
+        ? Math.hypot(startPos.x - goal.x, startPos.z - goal.z)
+        : null;
       try {
         await bot.pathfinder.goto(goal);
         return;
@@ -169,6 +175,30 @@ export function createTaskHelpers(ctx) {
             }
           }
           continue;
+        }
+        if (err.name === 'Timeout') {
+          const curPos = bot.entity?.position;
+          const curDist = (curPos && hasGoalCoords)
+            ? Math.hypot(curPos.x - goal.x, curPos.z - goal.z)
+            : null;
+          if (startDist != null && curDist != null && (startDist - curDist) >= 3) {
+            continue;
+          }
+          if (!retriedThinkTimeout && bot.pathfinder) {
+            retriedThinkTimeout = true;
+            const prevThink = bot.pathfinder.thinkTimeout;
+            bot.pathfinder.thinkTimeout = Math.max(15000, (Number(prevThink) || 5000) * 3);
+            try {
+              await bot.pathfinder.goto(goal);
+              return;
+            } catch (retryErr) {
+              if (signal?.aborted) throw retryErr;
+              err = retryErr;
+            } finally {
+              if (prevThink === undefined) delete bot.pathfinder.thinkTimeout;
+              else bot.pathfinder.thinkTimeout = prevThink;
+            }
+          }
         }
         throw err;
       }

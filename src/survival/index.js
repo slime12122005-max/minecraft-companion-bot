@@ -1,6 +1,6 @@
 import { resolveCandidateNames } from './constants.js';
 import { bestFood, emergencyHeal, autoEat } from './nutrition.js';
-import { isOnFire, isInLava, isNether, handleHazards, escapeContactHazard, isContactHazardBlock, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
+import { isOnFire, isInLava, isNether, handleHazards, escapeContactHazard, isContactHazardBlock, recordWaterTrap, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
 import {
   ITEM_DESPAWN_MS,
   DEFAULT_MAX_DEATH_DISTANCE,
@@ -34,7 +34,7 @@ import {
 } from './gather_tree.js';
 import { ensurePickaxe, gather, giveToOwner, countTargetItems } from './gather.js';
 
-export { resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, isSafePickupSpot };
+export { resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isSafePickupSpot };
 
 export class SurvivalManager {
   constructor(bot, config = {}, { memory = null, home = null, crafting = null, log = () => {} } = {}) {
@@ -56,6 +56,7 @@ export class SurvivalManager {
     this.lastWebDigAt = 0;
     this.lastSuffocationDigAt = 0;
     this.lastContactHazardAt = 0;
+    this.waterTraps = new Map();
     this._hazardJumpActive = false;
     this._lastUnstuckAt = 0;
     this._unstuckDir = 1;

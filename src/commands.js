@@ -47,6 +47,8 @@ const FUZZY_COMMAND_TABLE = [
   ['trang thai', { type: 'status' }],
   ['ngu', { type: 'sleep' }],
   ['thuc day', { type: 'wake' }],
+  ['cat long cuu', { type: 'shear_sheep', count: 6 }],
+  ['thuan hoa soi', { type: 'tame_wolf' }],
   ['an', { type: 'eat' }],
   ['don tui', { type: 'drop_junk' }],
   ['bat danh', { type: 'combat_on' }],
@@ -366,6 +368,16 @@ export class CommandRouter {
     if (['don tui', 'vut do dom', 'vut rac', 'drop junk'].includes(norm)) {
       return { type: 'drop_junk' };
     }
+    if (!negated) {
+      const shearMatch = norm.match(/^(?:cat|xen)\s+(?:(\d+)\s+)?(?:long\s+cuu|len)(?:\s|$)/);
+      if (shearMatch || ['cat long cuu', 'xen long cuu', 'cat len', 'shear', 'shear sheep'].includes(norm)) {
+        const count = shearMatch?.[1] ? Math.max(1, Math.min(64, Number(shearMatch[1]))) : 6;
+        return { type: 'shear_sheep', count };
+      }
+      if (['thuan hoa soi', 'thuan hoa cho', 'nuoi soi', 'nuoi cho', 'tame wolf', 'tame'].includes(norm)) {
+        return { type: 'tame_wolf' };
+      }
+    }
     if (norm === 'trang thai' || norm === 'status') {
       return { type: 'status' };
     }
@@ -668,7 +680,7 @@ export class CommandRouter {
   }
 
   helpText() {
-    return 'Lệnh: theo tôi, đứng đây, lại đây, đi tới <x y z|điểm>, lưu điểm <tên>, đây là nhà, đây là rương, về nhà, cất đồ, xem rương, lấy từ rương <sl> <đồ>, ngủ, thức dậy, ăn, kiếm đồ ăn, nhặt đồ chết, lấy <sl> <đồ>, chế tạo <sl> <đồ>, nung <sl> <đồ>, đào hầm [sl], làm ruộng, farm enderman [sl], đưa tôi <sl> <đồ>, bật/tắt đánh, dọn túi, bật web, dọn mặt bằng <file>, xây <file>, trang bị, trạng thái.';
+    return 'Lệnh: theo tôi, đứng đây, lại đây, đi tới <x y z|điểm>, lưu điểm <tên>, đây là nhà, đây là rương, về nhà, cất đồ, xem rương, lấy từ rương <sl> <đồ>, ngủ, thức dậy, ăn, kiếm đồ ăn, cắt lông cừu, thuần hóa sói, nhặt đồ chết, lấy <sl> <đồ>, chế tạo <sl> <đồ>, nung <sl> <đồ>, đào hầm [sl], làm ruộng, farm enderman [sl], đưa tôi <sl> <đồ>, bật/tắt đánh, dọn túi, bật web, dọn mặt bằng <file>, xây <file>, trang bị, trạng thái.';
   }
 }
 
