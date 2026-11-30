@@ -27,7 +27,7 @@ function createTreeHarness({
   blocks = [],
   startPos = pos(0.5, 64, 0.5),
   inventoryItems = [],
-  blockIds = { oak_log: 17, oak_wood: 18, oak_leaves: 19, spruce_log: 20, spruce_leaves: 21, grass_block: 2, cobblestone: 4 },
+  blockIds = { oak_log: 17, oak_wood: 18, oak_leaves: 19, spruce_log: 20, spruce_leaves: 21, birch_log: 22, birch_leaves: 23, dirt: 3, stone: 1, grass_block: 2, cobblestone: 4 },
   dropLogsOnDig = false,
   lowLeafBlockXRange = null,
 } = {}) {
@@ -404,4 +404,74 @@ test('tree constants, Vietnamese wood aliases, đốn/chop command verbs, and sa
     },
   };
   assert.equal(pickTreePillarItem(mixedBot)?.name, 'dirt');
+});
+
+test('gather prefers grounded tree over closer floating canopy logs, then chops remaining floating logs via pillar', async () => {
+  const blocks = [
+    // Closer floating canopy logs at x=1, y=69..70 (no trunk beneath)
+    ['1,69,0', { name: 'birch_log' }],
+    ['1,70,0', { name: 'birch_log' }],
+    // Grounded tree further away at x=5, y=64..67
+    ['5,64,0', { name: 'birch_log' }],
+    ['5,65,0', { name: 'birch_log' }],
+    ['5,66,0', { name: 'birch_log' }],
+    ['5,67,0', { name: 'birch_log' }],
+  ];
+
+  const { survival, dugBlocks, placedBlocks } = createTreeHarness({
+    blocks,
+    startPos: pos(0.5, 64, 0.5),
+    inventoryItems: [{ name: 'dirt', count: 8 }],
+  });
+
+  // Request 4 logs: should chop grounded tree at x=5 first without needing pillar
+  const got4 = await survival.gather('gỗ bạch dương', 4);
+  assert.equal(got4, 4);
+  assert.equal(dugBlocks[0]?.key, '5,64,0', 'Should start with grounded tree trunk instead of floating canopy');
+  assert.equal(placedBlocks.length, 0, 'Should not pillar when grounded tree satisfies requested count');
+
+  // Now only floating canopy logs remain -> should still pillar up and chop them
+  const gotRest = await survival.gather('gỗ bạch dương', 2);
+  assert.equal(gotRest, 2);
+  assert.ok(placedBlocks.length >= 1, 'Should pillar to chop remaining floating logs');
+});
+
+test('pillarUpOneBlock uses _placeBlockWithOptions(forceLook: ignore) and aborts jump when adjacent hitbox ceiling is solid', async () => {
+  const blocks = [];
+  for (let y = 64; y <= 71; y++) {
+    blocks.push([`2,${y},0`, { name: 'birch_log' }]);
+  }
+  const { bot, survival, placedBlocks } = createTreeHarness({
+    blocks,
+    startPos: pos(1.5, 64, 0.5),
+    inventoryItems: [{ name: 'dirt', count: 8 }],
+  });
+
+  const placeOptionCalls = [];
+  const origPlace = bot.placeBlock;
+  bot._placeBlockWithOptions = async (refBlock, faceVec, options) => {
+    placeOptionCalls.push(options);
+    return origPlace(refBlock, faceVec);
+  };
+
+  const got = await survival.gather('gỗ bạch dương', 4);
+  assert.equal(got, 8);
+  assert.ok(placedBlocks.length >= 1);
+  assert.ok(placeOptionCalls.some(o => o?.forceLook === 'ignore' && o?.swingArm === 'right'));
+
+  // Solid obstruction at curY+2 overlapping adjacent cell (1,66,0) when bot is at x=0.9 (within +-0.3 of x=1)
+  const blocksBlocked = [
+    ['0,71,0', { name: 'birch_log' }],
+    ['0,72,0', { name: 'birch_log' }],
+    ['1,66,0', { name: 'stone' }],
+  ];
+  const h2 = createTreeHarness({
+    blocks: blocksBlocked,
+    startPos: pos(0.9, 64, 0.5),
+    inventoryItems: [{ name: 'dirt', count: 8 }],
+  });
+  h2.bot.pathfinder.goto = async () => {}; // keep bot straddling x=0.9 next to x=1,66,0
+  const gotBlocked = await h2.survival.gather('gỗ bạch dương', 2);
+  assert.equal(gotBlocked, 0);
+  assert.equal(h2.placedBlocks.length, 0, 'Must abort pillar when adjacent hitbox ceiling cell is obstructed by solid block');
 });

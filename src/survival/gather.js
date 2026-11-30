@@ -1,8 +1,10 @@
 import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
 import { Vec3 } from 'vec3';
-import { hasPickaxeTier, requiredPickTier, PICK_ITEM_BY_TIER, PREP_HINT_BY_TIER } from '../readiness.js';
+import { bestPickTier, hasPickaxeTier, PICK_TIERS, requiredPickTier, PICK_ITEM_BY_TIER, PREP_HINT_BY_TIER } from '../readiness.js';
+import { resolveCraftName, STANDARD_RECIPES } from '../crafting_recipes.js';
 import { isTreeLogName, posKey, raceTimeout, resolveCandidateNames, sleep } from './constants.js';
+import { ensureAndEquipToolForBlock, ensureTorchAvailable, pickCraftableToolName } from './tool_helper.js';
 
 const BLOCK_DROP_EQUIVALENTS = {
   stone: ['cobblestone'],
@@ -149,70 +151,39 @@ async function equipForExcavation(ctx, block, reqTier, signal) {
   const bot = ctx.bot;
   const name = String(block?.name ?? '').toLowerCase();
   const isSoft = SOFT_OVERBURDEN_BLOCKS.has(name);
-  const items = bot.inventory?.items?.() ?? [];
 
-  if (isSoft) {
-    const shovel = SHOVEL_PRIORITY.map(n => items.find(i => i?.name === n)).find(Boolean);
-    if (shovel && typeof bot.equip === 'function') {
-      await bot.equip(shovel, 'hand').catch(() => {});
-      return;
-    }
-    if (bot.heldItem?.name?.endsWith?.('_pickaxe')) {
-      const filler = items.find(i => {
-        const iname = String(i?.name ?? '').toLowerCase();
-        return iname && !iname.endsWith('_pickaxe') && !iname.endsWith('_sword') && !iname.endsWith('_axe');
-      });
-      if (filler && typeof bot.equip === 'function') {
-        await bot.equip(filler, 'hand').catch(() => {});
-      } else if (typeof bot.unequip === 'function') {
-        await bot.unequip('hand').catch(() => {});
-      }
-    }
-    return;
-  }
-
-  if (reqTier && reqTier !== 'none' && typeof bot.inventory?.items === 'function') {
+  if (!isSoft && reqTier && reqTier !== 'none' && typeof bot.inventory?.items === 'function') {
     if (!hasPickaxeTier(bot.inventory.items() ?? [], reqTier)) {
       await ctx.ensurePickaxe(reqTier, signal);
     }
   }
 
-  const latestItems = bot.inventory?.items?.() ?? [];
-  const pick = PICKAXE_PRIORITY.map(n => latestItems.find(i => i?.name === n)).find(Boolean);
-  if (pick && typeof bot.equip === 'function') {
-    await bot.equip(pick, 'hand').catch(() => {});
-    return;
-  }
-  if (bot.tool?.equipForBlock) {
-    await bot.tool.equipForBlock(block, { requireHarvest: false }).catch(() => {});
-  }
+  return await ensureAndEquipToolForBlock(bot, block, {
+    crafting: ctx.crafting,
+    signal,
+    allowAutoCraft: true,
+    preferUnequipIfWrongTool: true,
+    equipMs: ctx._timeouts?.equipMs ?? 3500,
+  });
 }
 
 export async function placeMiningTorchIfDark(ctx, feetPos, stepIdx, signal) {
   const bot = ctx?.bot;
   if (!bot || !feetPos || typeof bot.placeBlock !== 'function') return false;
 
-  let needsTorch = stepIdx > 0 && stepIdx % 5 === 0;
+  let needsTorch = stepIdx === 1 || (stepIdx > 0 && stepIdx % 10 === 0);
   if (typeof bot.world?.getBlockLight === 'function') {
     const blockLight = bot.world.getBlockLight(feetPos);
     const skyLight = typeof bot.world?.getSkyLight === 'function' ? bot.world.getSkyLight(feetPos) : 0;
     const tod = bot.time?.timeOfDay;
     const isNight = bot.time?.isDay === false || (typeof tod === 'number' && tod >= 12542 && tod <= 23459);
-    needsTorch = blockLight < 7 && (skyLight < 7 || isNight);
+    const darkHere = blockLight < 7 && (skyLight < 7 || isNight);
+    needsTorch = darkHere && (stepIdx === 1 || (stepIdx > 0 && stepIdx % 10 === 0) || blockLight <= 2);
   }
   if (!needsTorch) return false;
 
-  const findTorch = () => (bot.inventory?.items?.() ?? []).find((i) => i?.name === 'torch') ?? null;
-  let torchItem = findTorch();
-  if (!torchItem && stepIdx >= 2 && ctx.crafting?.craftItem) {
-    const items = bot.inventory?.items?.() ?? [];
-    const hasFuel = items.some((i) => (i?.name === 'coal' || i?.name === 'charcoal') && (i.count ?? 1) >= 1);
-    const hasStick = items.some((i) => i?.name === 'stick' && (i.count ?? 1) >= 1);
-    if (hasFuel && hasStick) {
-      await ctx.crafting.craftItem('torch', 4, signal).catch(() => {});
-      torchItem = findTorch();
-    }
-  }
+  await ensureTorchAvailable(bot, ctx.crafting, { minCount: 1, craftCount: 4, signal });
+  const torchItem = (bot.inventory?.items?.() ?? []).find((i) => i?.name === 'torch') ?? null;
   if (!torchItem) return false;
 
   const feetBlk = bot.blockAt?.(feetPos);
@@ -328,9 +299,68 @@ async function excavateStaircaseForStone(ctx, {
   }
   if (!chosenDir) return 0;
 
+  const dim = String(bot.game?.dimension ?? 'overworld').replace(/^minecraft:/, '');
+  let entrance = { x: startX, y: startY, z: startZ };
+  let resumedPoi = null;
   let cur = { x: startX, y: startY, z: startZ };
+  let inTargetLayer = false;
   const stairSteps = [{ x: startX, y: startY, z: startZ }];
   let dugTargets = 0;
+
+  if (typeof ctx.memory?.queryPois === 'function') {
+    const existingMines = ctx.memory.queryPois({
+      category: 'mine_shaft',
+      dimension: dim,
+      near: startPos,
+      maxDistance: 48,
+      limit: 5,
+    });
+    for (const poi of existingMines) {
+      const tip = poi?.metadata?.tip;
+      const dir = poi?.metadata?.dir;
+      if (poi?.metadata?.blocked || !tip || !dir) continue;
+      let reachedTip = false;
+      if (typeof bot.pathfinder?.goto === 'function') {
+        try {
+          await ctx._gotoWithTimeout(new goals.GoalNear(tip.x + 0.5, tip.y, tip.z + 0.5, 1.5), {
+            timeoutMs: Math.min(12000, ctx._timeouts.gotoMs),
+            stuckMs: Math.min(4000, ctx._timeouts.stuckMs),
+            signal,
+            isPaused,
+          });
+          const bp = bot.entity?.position;
+          reachedTip = Boolean(bp && Math.hypot(bp.x - (tip.x + 0.5), bp.z - (tip.z + 0.5)) <= 2.8 && Math.abs(bp.y - tip.y) <= 2.2);
+        } catch (err) {
+          if (signal?.aborted) throw new Error('Đã hủy');
+          reachedTip = false;
+        }
+      } else {
+        reachedTip = true;
+        if (bot.entity) bot.entity.position = new Vec3(tip.x + 0.5, tip.y, tip.z + 0.5);
+      }
+
+      if (reachedTip) {
+        resumedPoi = poi;
+        chosenDir = { x: Math.sign(dir.x), z: Math.sign(dir.z) };
+        entrance = poi.metadata.entrance ?? { x: poi.x, y: poi.y, z: poi.z };
+        cur = { x: Math.floor(tip.x), y: Math.floor(tip.y), z: Math.floor(tip.z) };
+        inTargetLayer = Boolean(poi.metadata.inTargetLayer);
+        stairSteps.push({ ...cur });
+        ctx.log?.(`⛏️ Tiếp tục đào đường hầm cũ tại (${cur.x}, ${cur.y}, ${cur.z}).`);
+        break;
+      } else if (typeof ctx.memory?.upsertPoi === 'function') {
+        ctx.memory.upsertPoi({
+          category: 'mine_shaft',
+          label: poi.label,
+          dimension: dim,
+          x: poi.x,
+          y: poi.y,
+          z: poi.z,
+          metadata: { ...poi.metadata, blocked: true },
+        });
+      }
+    }
+  }
 
   const digCellIfSolid = async (p) => {
     if (signal?.aborted) throw new Error('Đã hủy');
@@ -347,20 +377,34 @@ async function excavateStaircaseForStone(ctx, {
     const above = bot.blockAt(new Vec3(p.x, p.y + 1, p.z));
     if (above && FALLING_HAZARD_BLOCKS.has(String(above.name ?? '').toLowerCase())) return false;
 
+    const blkName = String(blk.name ?? '').toLowerCase();
     const isTarget = ids.includes(blk.type);
-    if (isTarget && reqTier !== 'none' && typeof bot.inventory?.items === 'function') {
-      if (!hasPickaxeTier(bot.inventory.items() ?? [], reqTier)) {
-        const ok = await ctx.ensurePickaxe(reqTier, signal);
+    const blkReqTier = isTarget ? reqTier : (blkName.endsWith('_ore') ? requiredPickTier(blkName) : 'none');
+    if (blkReqTier && blkReqTier !== 'none' && typeof bot.inventory?.items === 'function') {
+      if (!hasPickaxeTier(bot.inventory.items() ?? [], blkReqTier)) {
+        const ok = await ctx.ensurePickaxe(blkReqTier, signal);
         if (!ok) {
+          if (!isTarget) return false;
           if (dugTargets > 0) return false;
-          const reqPick = PICK_ITEM_BY_TIER[reqTier] ?? reqTier;
-          const hint = PREP_HINT_BY_TIER[reqTier];
+          const reqPick = PICK_ITEM_BY_TIER[blkReqTier] ?? blkReqTier;
+          const hint = PREP_HINT_BY_TIER[blkReqTier];
           throw new Error(`Chưa có công cụ đủ cấp (cần ${reqPick}).${hint ? ` Gợi ý: ${hint}.` : ''}`);
         }
       }
     }
 
-    await equipForExcavation(ctx, blk, reqTier, signal);
+    const eqRes = await equipForExcavation(ctx, blk, blkReqTier, signal);
+    if (eqRes?.crafted && typeof bot.pathfinder?.goto === 'function') {
+      const bp = bot.entity?.position;
+      if (bp && (Math.hypot(bp.x - (cur.x + 0.5), bp.z - (cur.z + 0.5)) > 1.8 || Math.abs(bp.y - cur.y) > 1.5)) {
+        await ctx._gotoWithTimeout(new goals.GoalBlock(cur.x, cur.y, cur.z), {
+          timeoutMs: Math.min(5000, ctx._timeouts.gotoMs),
+          stuckMs: Math.min(2500, ctx._timeouts.stuckMs),
+          signal,
+          isPaused,
+        }).catch(() => {});
+      }
+    }
     const prevType = blk.type;
     await ctx._digWithTimeout(blk, { signal });
     const after = bot.blockAt(p);
@@ -419,9 +463,66 @@ async function excavateStaircaseForStone(ctx, {
     }
   };
 
+  const mineNearbyOresOrTargets = async (radius = 5) => {
+    const visitedOres = new Set();
+    for (let pass = 0; pass < 4 && dugTargets < needed; pass++) {
+      const oreTargets = [];
+      for (let dx = -radius; dx <= radius; dx++) {
+        for (let dz = -radius; dz <= radius; dz++) {
+          for (let dy = -1; dy <= 3; dy++) {
+            const p = new Vec3(cur.x + dx, cur.y + dy, cur.z + dz);
+            const k = posKey(p);
+            if (visitedOres.has(k)) continue;
+            const b = bot.blockAt(p);
+            if (!b || b.type === 0) continue;
+            const bName = String(b.name ?? '').toLowerCase();
+            const matchTarget = ids.includes(b.type);
+            const matchOre = bName.endsWith('_ore');
+            if (!matchTarget && !matchOre) continue;
+            if (!matchTarget && !hasExposedAirFace(bot, p)) continue;
+            if (hasAdjacentLiquid(bot, p) || isProtectedExcavationBlock(b, homePos)) continue;
+            const tierNeed = matchTarget ? reqTier : requiredPickTier(bName);
+            const inv = bot.inventory?.items?.() ?? [];
+            if (tierNeed && tierNeed !== 'none' && !hasPickaxeTier(inv, tierNeed)) continue;
+            oreTargets.push({ pos: p, dist: Math.hypot(dx, dy, dz) });
+          }
+        }
+      }
+      if (oreTargets.length === 0) break;
+      oreTargets.sort((a, b) => a.dist - b.dist);
+      const target = oreTargets[0].pos;
+      visitedOres.add(posKey(target));
+
+      // Step toward the ore along Manhattan axes at cur.y until within 3 blocks reach
+      let guard = 0;
+      while (
+        guard++ < 4 &&
+        Math.hypot(target.x - cur.x, target.y - (cur.y + 1), target.z - cur.z) > 3.2
+      ) {
+        const dx = target.x - cur.x;
+        const dz = target.z - cur.z;
+        const stepX = Math.abs(dx) >= Math.abs(dz) ? Math.sign(dx) : 0;
+        const stepZ = stepX === 0 ? Math.sign(dz) : 0;
+        if (stepX === 0 && stepZ === 0) break;
+        const nx = cur.x + stepX;
+        const nz = cur.z + stepZ;
+        if (!isColumnSafe(nx, cur.y, cur.y + 1, nz)) break;
+        const okHead = await digCellIfSolid(new Vec3(nx, cur.y + 1, nz));
+        const okFeet = okHead ? await digCellIfSolid(new Vec3(nx, cur.y, nz)) : false;
+        if (!okHead || !okFeet) break;
+        const moved = await stepTo(nx, cur.y, nz);
+        if (!moved) break;
+        await placeMiningTorchIfDark(ctx, new Vec3(cur.x, cur.y, cur.z), stairSteps.length - 1, signal);
+      }
+
+      if (Math.hypot(target.x - cur.x, target.y - (cur.y + 1), target.z - cur.z) <= 4.5) {
+        await digCellIfSolid(target);
+      }
+    }
+  };
+
   // Phase 1: Walkable 4-high staircase descent (ample jump headroom) with priority torch lighting
-  let inTargetLayer = false;
-  for (let step = 0; step < 11 && dugTargets < needed; step++) {
+  for (let step = 0; !inTargetLayer && step < 11 && dugTargets < needed; step++) {
     const nx = cur.x + chosenDir.x;
     const ny = cur.y - 1;
     const nz = cur.z + chosenDir.z;
@@ -433,7 +534,20 @@ async function excavateStaircaseForStone(ctx, {
     for (let yy = clearTopY; yy >= ny; yy--) {
       if (dugTargets >= needed) break;
       const ok = await digCellIfSolid(new Vec3(nx, yy, nz));
-      if (!ok) return dugTargets;
+      if (!ok) {
+        if (typeof ctx.memory?.upsertPoi === 'function' && (stairSteps.length > 1 || resumedPoi)) {
+          ctx.memory.upsertPoi({
+            category: 'mine_shaft',
+            label: resumedPoi?.label ?? `mine_${entrance.x}_${entrance.y}_${entrance.z}`,
+            dimension: dim,
+            x: entrance.x,
+            y: entrance.y,
+            z: entrance.z,
+            metadata: { entrance, tip: { ...cur }, dir: { ...chosenDir }, inTargetLayer, blocked: false },
+          });
+        }
+        return dugTargets;
+      }
     }
     if (dugTargets >= needed) break;
 
@@ -450,26 +564,81 @@ async function excavateStaircaseForStone(ctx, {
   }
   if (dugTargets > 0) inTargetLayer = true;
 
-  // Phase 2: Short 2-high horizontal quarry along the stone layer with torch lighting
+  // Phase 2: 2-high horizontal quarry along the target layer, scanning nearby ores + side branches
+  let blockedForward = false;
   for (let h = 0; h < 12 && inTargetLayer && dugTargets < needed; h++) {
     await harvestNearbyReachableTargets();
+    await mineNearbyOresOrTargets(5);
     if (dugTargets >= needed) break;
 
     const nx = cur.x + chosenDir.x;
     const ny = cur.y;
     const nz = cur.z + chosenDir.z;
-    if (!isColumnSafe(nx, ny, ny + 1, nz)) break;
+    if (!isColumnSafe(nx, ny, ny + 1, nz)) {
+      blockedForward = true;
+      break;
+    }
 
     for (let yy = ny + 1; yy >= ny; yy--) {
       if (dugTargets >= needed) break;
       const ok = await digCellIfSolid(new Vec3(nx, yy, nz));
-      if (!ok) return dugTargets;
+      if (!ok) {
+        blockedForward = true;
+        break;
+      }
     }
-    if (dugTargets >= needed) break;
+    if (blockedForward || dugTargets >= needed) break;
     const moved = await stepTo(nx, ny, nz);
-    if (!moved) break;
+    if (!moved) {
+      blockedForward = true;
+      break;
+    }
 
     await placeMiningTorchIfDark(ctx, new Vec3(cur.x, cur.y, cur.z), stairSteps.length - 1, signal);
+  }
+
+  // Phase 2b: Excavate left/right side branches at target layer when more blocks/ores are still needed
+  if (inTargetLayer && dugTargets < needed) {
+    const branchBase = { ...cur };
+    const sideDirs = [
+      { x: -chosenDir.z, z: chosenDir.x },
+      { x: chosenDir.z, z: -chosenDir.x },
+    ];
+    for (const sDir of sideDirs) {
+      if (dugTargets >= needed) break;
+      cur = { ...branchBase };
+      for (let b = 0; b < 4 && dugTargets < needed; b++) {
+        const bx = cur.x + sDir.x;
+        const by = cur.y;
+        const bz = cur.z + sDir.z;
+        if (!isColumnSafe(bx, by, by + 1, bz)) break;
+        const okTop = await digCellIfSolid(new Vec3(bx, by + 1, bz));
+        const okBot = okTop ? await digCellIfSolid(new Vec3(bx, by, bz)) : false;
+        if (!okTop || !okBot) break;
+        const moved = await stepTo(bx, by, bz);
+        if (!moved) break;
+        await placeMiningTorchIfDark(ctx, new Vec3(cur.x, cur.y, cur.z), stairSteps.length - 1, signal);
+        await mineNearbyOresOrTargets(5);
+      }
+    }
+  }
+
+  if (typeof ctx.memory?.upsertPoi === 'function' && (stairSteps.length > 1 || resumedPoi)) {
+    ctx.memory.upsertPoi({
+      category: 'mine_shaft',
+      label: resumedPoi?.label ?? `mine_${entrance.x}_${entrance.y}_${entrance.z}`,
+      dimension: dim,
+      x: entrance.x,
+      y: entrance.y,
+      z: entrance.z,
+      metadata: {
+        entrance,
+        tip: { ...cur },
+        dir: { ...chosenDir },
+        inTargetLayer,
+        blocked: blockedForward && dugTargets === 0,
+      },
+    });
   }
 
   if (dugTargets > 0 && ctx._collectNearbyItemDrops) {
@@ -478,7 +647,7 @@ async function excavateStaircaseForStone(ctx, {
 
   // Walk cleanly back up the staircase entrance in live play so bot returns onto walkable surface
   if (stairSteps.length > 1 && typeof bot.pathfinder?.goto === 'function' && bot._client) {
-    await ctx._gotoWithTimeout(new goals.GoalNear(startX + 0.5, startY, startZ + 0.5, 1.5), {
+    await ctx._gotoWithTimeout(new goals.GoalNear(entrance.x + 0.5, entrance.y, entrance.z + 0.5, 1.5), {
       timeoutMs: Math.min(8000, ctx._timeouts.gotoMs),
       stuckMs: Math.min(3000, ctx._timeouts.stuckMs),
       signal,
@@ -511,9 +680,27 @@ export async function ensurePickaxe(ctx, tier = 'none', signal = null) {
   if (!tier || tier === 'none') return true;
   if (typeof ctx.bot.inventory?.items !== 'function') return true;
   const current = ctx.bot.inventory.items() ?? [];
-  if (hasPickaxeTier(current, tier)) return true;
+  if (hasPickaxeTier(current, tier)) {
+    const curBest = bestPickTier(current);
+    const curRank = PICK_TIERS[curBest] ?? 0;
+    if (curRank < PICK_TIERS.diamond && ctx.crafting?.craftItem) {
+      const upgradedName = pickCraftableToolName('pickaxe', current, {
+        bot: ctx.bot,
+        minTierRank: curRank + 1,
+      });
+      if (upgradedName) {
+        await ctx.crafting.craftItem(upgradedName, 1, signal).catch(() => {});
+      }
+    }
+    return true;
+  }
 
-  const itemName = PICK_ITEM_BY_TIER[tier];
+  const minRank = PICK_TIERS[tier] ?? 1;
+  const bestCraftName = pickCraftableToolName('pickaxe', current, {
+    bot: ctx.bot,
+    minTierRank: minRank,
+  });
+  const itemName = bestCraftName || PICK_ITEM_BY_TIER[tier];
   if (itemName && ctx.crafting?.craftItem) {
     await ctx.crafting.craftItem(itemName, 1, signal).catch(() => {});
   }
@@ -609,7 +796,40 @@ export async function gather(ctx, targetText, count = 16, signal = null, { isPau
     if (positions.length === 0) break;
 
     if (isTreeTarget) {
-      const treeRes = await ctx._chopWholeTree(positions[0], ids, targetText, skipped, signal, isPaused);
+      let seedCandidate = positions[0];
+      if (positions.length > 1 && ctx.bot.entity?.position && typeof ctx.bot.blockAt === 'function') {
+        const bp = ctx.bot.entity.position;
+        const botFootY = Math.floor(bp.y);
+        const isGroundedTreeSeed = (pos) => {
+          const px = Math.floor(pos.x);
+          const pz = Math.floor(pos.z);
+          let cy = Math.floor(pos.y);
+          for (let step = 0; step < 6; step++) {
+            const belowLog = ctx.bot.blockAt(new Vec3(px, cy - 1, pz));
+            if (isTreeLogName(belowLog?.name)) {
+              cy--;
+            } else {
+              break;
+            }
+          }
+          const support = ctx.bot.blockAt(new Vec3(px, cy - 1, pz));
+          const sName = String(support?.name ?? '').toLowerCase();
+          return Boolean(support && support.type !== 0 && support.boundingBox !== 'empty' && !sName.endsWith('_leaves'));
+        };
+        const grounded = positions.filter(isGroundedTreeSeed);
+        if (grounded.length > 0) {
+          grounded.sort((a, b) => {
+            const comfortA = Math.abs(a.y - botFootY) <= 4 ? 0 : 1;
+            const comfortB = Math.abs(b.y - botFootY) <= 4 ? 0 : 1;
+            if (comfortA !== comfortB) return comfortA - comfortB;
+            const dA = Math.hypot(a.x + 0.5 - bp.x, a.y - bp.y, a.z + 0.5 - bp.z);
+            const dB = Math.hypot(b.x + 0.5 - bp.x, b.y - bp.y, b.z + 0.5 - bp.z);
+            return dA - dB;
+          });
+          seedCandidate = grounded[0];
+        }
+      }
+      const treeRes = await ctx._chopWholeTree(seedCandidate, ids, targetText, skipped, signal, isPaused);
       collected += treeRes.collected;
       if (!treeRes.anySuccess && positions.every(p => skipped.has(posKey(p)))) {
         break;
@@ -683,6 +903,11 @@ export async function gather(ctx, targetText, count = 16, signal = null, { isPau
       }
 
       try {
+        await ensureAndEquipToolForBlock(ctx.bot, block, {
+          crafting: ctx.crafting,
+          signal,
+          equipMs: ctx._timeouts?.equipMs ?? 3500,
+        });
         await ctx._collectBlockWithTimeout(block, { signal });
         const after = ctx.bot.blockAt(blockPos);
         if (!after || after.type !== block.type) {
@@ -759,7 +984,14 @@ export async function giveToOwner(ctx, ownerName, targetText, count = 1, signal 
   }
 
   const candidates = resolveCandidateNames(targetText);
-  const findMatchingItems = () => (ctx.bot.inventory?.items?.() ?? []).filter(i => {
+  const allOwnedItems = () => {
+    const list = [...(ctx.bot.inventory?.items?.() ?? [])];
+    if (ctx.bot.heldItem && !list.includes(ctx.bot.heldItem)) {
+      list.unshift(ctx.bot.heldItem);
+    }
+    return list;
+  };
+  const findMatchingItems = () => allOwnedItems().filter(i => {
     const name = i?.name?.toLowerCase() ?? '';
     return candidates.some(c => name === c || name.includes(c));
   });
@@ -768,6 +1000,17 @@ export async function giveToOwner(ctx, ownerName, targetText, count = 1, signal 
   if (items.length === 0 && ctx.bot.entity?.position && typeof ctx.bot.pathfinder?.goto === 'function') {
     await ctx._collectNearbyItemDrops(ctx.bot.entity.position, signal, isPaused);
     items = findMatchingItems();
+  }
+
+  if (items.length === 0 && typeof ctx.crafting?.craftItem === 'function') {
+    const resolvedCraft = resolveCraftName(targetText, ctx.bot.registry, allOwnedItems());
+    if (resolvedCraft && (STANDARD_RECIPES[resolvedCraft] || resolvedCraft.endsWith('_planks'))) {
+      const wantQty = (count === 'all' || count === Infinity)
+        ? 1
+        : Math.max(1, Math.min(Number(count) || 1, 16));
+      await ctx.crafting.craftItem(resolvedCraft, wantQty, signal);
+      items = findMatchingItems();
+    }
   }
 
   if (items.length === 0) {
@@ -803,10 +1046,12 @@ export async function giveToOwner(ctx, ownerName, targetText, count = 1, signal 
 
   const targetOwner = ctx.bot.players?.[ownerName]?.entity ?? owner;
   if (typeof ctx.bot.lookAt === 'function' && targetOwner?.position) {
+    const forceLook = !ctx.bot._client;
     await raceTimeout(
-      ctx.bot.lookAt(targetOwner.position.offset(0, 1.5, 0), true),
+      ctx.bot.lookAt(targetOwner.position.offset(0, 1.5, 0), forceLook),
       ctx._timeouts.lookMs
     ).catch(() => {});
+    if (ctx.bot._client) await sleep(120);
   }
 
   const giveAll = count === 'all' || count === Infinity;
@@ -817,9 +1062,13 @@ export async function giveToOwner(ctx, ownerName, targetText, count = 1, signal 
   for (const stack of items) {
     if (signal?.aborted) throw new Error('Đã hủy');
     if (remaining <= 0) break;
-    const amount = giveAll ? stack.count : Math.min(remaining, stack.count);
+    const amount = giveAll ? (stack.count ?? 1) : Math.min(remaining, stack.count ?? 1);
     if (amount <= 0) continue;
-    await ctx.bot.toss(stack.type, stack.metadata ?? null, amount);
+    if (typeof ctx.bot.tossStack === 'function' && amount >= (stack.count ?? 1)) {
+      await ctx.bot.tossStack(stack);
+    } else {
+      await ctx.bot.toss(stack.type, stack.metadata ?? null, amount);
+    }
     if (giveAll) {
       givenCount += amount;
     } else {

@@ -1,7 +1,18 @@
+import pf from 'mineflayer-pathfinder';
+const { goals } = pf;
 import { raceTimeout } from './constants.js';
 
 const FALLING_SUFFOCATION_BLOCKS = new Set(['sand', 'red_sand', 'gravel']);
 const SHOVEL_PREFERRED_BLOCKS = new Set(['sand', 'red_sand', 'gravel', 'dirt']);
+export const CONTACT_HAZARD_BLOCKS = new Set([
+  'sweet_berry_bush',
+  'powder_snow',
+  'cactus',
+  'wither_rose',
+  'campfire',
+  'soul_campfire',
+]);
+export const FLOOR_BURN_BLOCKS = new Set(['magma_block', 'campfire', 'soul_campfire']);
 const NON_SUFFOCATING_KEYWORDS = [
   'air', 'water', 'lava', 'glass', 'leaves', 'ice', 'slime_block', 'honey_block',
   'piston', 'fence', 'door', 'trapdoor', 'slab', 'stairs', 'wall', 'pane', 'bars',
@@ -288,36 +299,151 @@ export async function handleHazards(ctx) {
     }
   }
 
-  // 5. Anti-stuck when pathfinder is trying to move
-  if (!ctx.eating && !ctx.hazardBusy && !ctx.bot.isSleeping && ctx.bot.pathfinder?.isMoving?.()) {
-    const distFromTrack = ctx._lastTrackPos
-      ? Math.hypot(
-          entity.position.x - ctx._lastTrackPos.x,
-          entity.position.y - ctx._lastTrackPos.y,
-          entity.position.z - ctx._lastTrackPos.z
-        )
-      : Infinity;
-    if (!ctx._lastTrackPos || distFromTrack >= 0.35) {
-      ctx._lastTrackPos = entity.position.clone
-        ? entity.position.clone()
-        : { x: entity.position.x, y: entity.position.y, z: entity.position.z };
-      ctx._lastTrackAt = now;
-      ctx._unstuckCount = 0;
-    } else if (now - ctx._lastTrackAt >= 4000 && now - ctx._lastUnstuckAt >= 4000) {
-      ctx._lastUnstuckAt = now;
-      ctx._lastTrackAt = now;
-      ctx._unstuckCount = (ctx._unstuckCount ?? 0) + 1;
-      performUnstuckStep(ctx, {
-        stage: ctx._unstuckCount >= 2 ? 2 : 1,
-        repath: false,
-      }).catch(() => {});
-      acted = true;
-    }
-  } else {
-    ctx._lastTrackPos = null;
-    ctx._lastTrackAt = now;
-    ctx._unstuckCount = 0;
+  // 4b. Escape contact / floor hazards (magma block, campfire, sweet berry bush, powder snow, cactus, wither rose)
+  if (await escapeContactHazard(ctx, now)) {
+    acted = true;
   }
 
   return acted;
+}
+
+export function isContactHazardBlock(name) {
+  const n = String(name ?? '').toLowerCase();
+  return CONTACT_HAZARD_BLOCKS.has(n) || FLOOR_BURN_BLOCKS.has(n);
+}
+
+function offsetFloor(pos, dx = 0, dy = 0, dz = 0) {
+  return { x: Math.floor(pos.x) + dx, y: Math.floor(pos.y) + dy, z: Math.floor(pos.z) + dz };
+}
+
+function isPassableNonHazard(block) {
+  if (!block) return true;
+  const n = String(block.name ?? '').toLowerCase();
+  if (!n || n === 'air' || n === 'cave_air' || n === 'void_air' || block.type === 0) return true;
+  if (n.includes('lava') || n.includes('fire') || isContactHazardBlock(n)) return false;
+  return block.boundingBox === 'empty';
+}
+
+function isSafeStandingFloor(block) {
+  if (!block) return false;
+  const n = String(block.name ?? '').toLowerCase();
+  if (!n || n === 'air' || n === 'cave_air' || n === 'void_air' || block.type === 0) return false;
+  if (n.includes('lava') || n.includes('fire') || n.includes('water') || isContactHazardBlock(n)) return false;
+  return block.boundingBox !== 'empty';
+}
+
+function findAdjacentSafeBlock(bot, pos) {
+  if (!bot || typeof bot.blockAt !== 'function' || !pos) return null;
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const nx = bx + dx;
+    const nz = bz + dz;
+    for (const dy of [0, 1]) {
+      const ny = by + dy;
+      const body0 = bot.blockAt({ x: nx, y: ny, z: nz });
+      const body1 = bot.blockAt({ x: nx, y: ny + 1, z: nz });
+      const ground = bot.blockAt({ x: nx, y: ny - 1, z: nz });
+      if (isPassableNonHazard(body0) && isPassableNonHazard(body1) && isSafeStandingFloor(ground)) {
+        return { x: nx, y: ny, z: nz };
+      }
+    }
+  }
+  return null;
+}
+
+export async function escapeContactHazard(ctx, now = Date.now()) {
+  const bot = ctx?.bot;
+  const pos = bot?.entity?.position;
+  if (!bot || bot.isSleeping || !pos || typeof bot.blockAt !== 'function') return false;
+  if (now - (ctx.lastContactHazardAt ?? 0) < 900) return false;
+
+  const feet = bot.blockAt(offsetFloor(pos, 0, 0, 0));
+  const head = bot.blockAt(offsetFloor(pos, 0, 1, 0));
+  const below = bot.blockAt(offsetFloor(pos, 0, -1, 0));
+
+  const feetName = String(feet?.name ?? '').toLowerCase();
+  const headName = String(head?.name ?? '').toLowerCase();
+  const belowName = String(below?.name ?? '').toLowerCase();
+
+  const inPowderSnow =
+    feetName === 'powder_snow' ||
+    headName === 'powder_snow' ||
+    Number(bot.entity?.freezeTicks ?? 0) > 40;
+  const inBerryBush = feetName === 'sweet_berry_bush' || headName === 'sweet_berry_bush';
+  const inContactBlock = CONTACT_HAZARD_BLOCKS.has(feetName) || CONTACT_HAZARD_BLOCKS.has(headName);
+  const onHotFloor = FLOOR_BURN_BLOCKS.has(belowName) || FLOOR_BURN_BLOCKS.has(feetName);
+
+  if (!inPowderSnow && !inBerryBush && !inContactBlock && !onHotFloor) {
+    return false;
+  }
+
+  ctx.lastContactHazardAt = now;
+  const hazardLabel = inPowderSnow
+    ? 'powder_snow'
+    : (inBerryBush ? 'sweet_berry_bush' : (FLOOR_BURN_BLOCKS.has(belowName) ? belowName : (feetName || headName)));
+
+  await runHazardHandAction(ctx, async () => {
+    try {
+      const items = bot.inventory?.items?.() ?? [];
+      if (inPowderSnow) {
+        const equippedFeetName = String(bot.inventory?.slots?.[8]?.name ?? '').toLowerCase();
+        const leatherBoots = items.find((i) => i?.name?.toLowerCase() === 'leather_boots');
+        if (leatherBoots && equippedFeetName !== 'leather_boots' && typeof bot.equip === 'function') {
+          try {
+            await bot.equip(leatherBoots, 'feet');
+            ctx.log?.('🥾 Đã mang giày da để không lún tuyết bột');
+          } catch {}
+        } else {
+          const snowBlock = feetName === 'powder_snow' ? feet : (headName === 'powder_snow' ? head : null);
+          if (snowBlock && typeof bot.dig === 'function') {
+            try {
+              await raceTimeout(bot.dig(snowBlock), 1800, () => {
+                try { bot.stopDigging?.(); } catch {}
+              });
+            } catch {}
+          }
+        }
+      }
+
+      if (inBerryBush && typeof bot.dig === 'function') {
+        const bushBlock = feetName === 'sweet_berry_bush' ? feet : head;
+        if (bushBlock) {
+          try {
+            await raceTimeout(bot.dig(bushBlock), 1200, () => {
+              try { bot.stopDigging?.(); } catch {}
+            });
+          } catch {}
+        }
+      }
+
+      const safeSpot = findAdjacentSafeBlock(bot, pos);
+      if (safeSpot) {
+        if (typeof bot.lookAt === 'function') {
+          try { await bot.lookAt({ x: safeSpot.x + 0.5, y: pos.y + 1.2, z: safeSpot.z + 0.5 }, true); } catch {}
+        }
+        if (typeof bot.setControlState === 'function') {
+          if (!ctx._unstuckTimers) ctx._unstuckTimers = new Set();
+          for (const key of ['forward', 'jump']) {
+            try { bot.setControlState(key, true); } catch {}
+            const timer = setTimeout(() => {
+              ctx._unstuckTimers?.delete(timer);
+              if (key === 'jump' && ctx._hazardJumpActive) return;
+              try { bot.setControlState(key, false); } catch {}
+            }, 240);
+            timer.unref?.();
+            ctx._unstuckTimers.add(timer);
+          }
+        } else if (bot.pathfinder && goals?.GoalNear && !bot.pathfinder.isMoving?.()) {
+          try {
+            bot.pathfinder.setGoal(new goals.GoalNear(safeSpot.x + 0.5, safeSpot.y, safeSpot.z + 0.5, 0.5));
+          } catch {}
+        }
+      }
+      ctx.log?.(`⚠️ Thoát khối nguy hiểm (${hazardLabel})`);
+    } catch {}
+  });
+
+  return true;
 }

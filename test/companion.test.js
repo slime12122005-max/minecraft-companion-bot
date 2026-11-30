@@ -344,6 +344,21 @@ test('CompanionManager mirrors player tui/ong pronouns and handles urgent rescue
     assert.ok(gotos.length >= 1);
     assert.equal(gotos[0].x, 3);
     assert.equal(gotos[0].z, 0);
+
+    // 3) Owner says "có gỗ mà sao ko chế đi" with birch_logx38 + stickx7 -> triggers wooden_pickaxe craft
+    fakeBot.inventory.items = () => [
+      { name: 'birch_log', count: 38 },
+      { name: 'stick', count: 7 },
+    ];
+    let craftedRequest = null;
+    session.crafting.craftItem = async (target, count) => {
+      craftedRequest = { target, count };
+      return { name: target, count };
+    };
+    fakeBot._chats.length = 0;
+    fakeBot.emit('chat', 'araslime', 'có gỗ mà sao ko chế đi');
+    await new Promise(r => setTimeout(r, 60));
+    assert.deepEqual(craftedRequest, { target: 'wooden_pickaxe', count: 1 });
   } finally {
     await session.cleanup();
   }

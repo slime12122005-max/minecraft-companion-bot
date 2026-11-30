@@ -46,6 +46,7 @@ const FUZZY_COMMAND_TABLE = [
   ['trang bi', { type: 'gear' }],
   ['trang thai', { type: 'status' }],
   ['ngu', { type: 'sleep' }],
+  ['thuc day', { type: 'wake' }],
   ['an', { type: 'eat' }],
   ['don tui', { type: 'drop_junk' }],
   ['bat danh', { type: 'combat_on' }],
@@ -168,7 +169,7 @@ function cleanConversationalNorm(norm) {
     out = next;
   }
   out = out.replace(
-    /(?<=\b(?:lay|tim kiem|tim|kiem|chat|don|dao|hai|san|che tao|lam|nung|nuong|dua|xay)\s+)(?:(?:cho|ho|giup|gium|dum)\s+(?:toi|minh|tui|tao|ong|ba|anh|chi|em|bro|fen)|dum|gium|ho|giup|xin)\s+/g,
+    /(?<=\b(?:lay|tim kiem|tim|kiem|chat|don|dao|hai|san|che tao|ghep|ren|lam|nung|nuong|dua|xay)\s+)(?:(?:cho|ho|giup|gium|dum)\s+(?:toi|minh|tui|tao|ong|ba|ban|cau|anh|chi|em|bro|fen)|dum|gium|ho|giup|xin)\s+/g,
     ''
   );
   return out.trim();
@@ -195,6 +196,8 @@ const PREFIX_EMERGENCY_COMMANDS = Object.freeze({
   '!xacnhan': { type: 'confirm' },
   '!eat': { type: 'eat' },
   '!an': { type: 'eat' },
+  '!wake': { type: 'wake' },
+  '!day': { type: 'wake' },
   '!status': { type: 'status' },
   '!help': { type: 'help' },
 });
@@ -320,6 +323,9 @@ export class CommandRouter {
     if (norm === 'ngu' || norm === 'sleep') {
       return { type: 'sleep' };
     }
+    if (!negated && ['day', 'day di', 'thuc day', 'thuc day di', 'roi giuong', 'wake', 'wake up'].includes(norm)) {
+      return { type: 'wake' };
+    }
     if (norm === 'nhat do chet' || norm === 'nhat do' || norm === 'recover') {
       return { type: 'recover_death' };
     }
@@ -349,6 +355,13 @@ export class CommandRouter {
     }
     if (['an', 'an di', 'eat'].includes(norm)) {
       return { type: 'eat' };
+    }
+    if (
+      /^(?:kiem|tim|lay)\s+(?:them\s+)?(?:do an|thuc an|luong thuc|food)(?:\s|$)/.test(norm) ||
+      /^(?:di san|san thu|san ban|bat ca|forage|hunt)(?:\s|$)/.test(norm)
+    ) {
+      const deliver = hasDeliverToOwnerPhrase(raw);
+      return { type: 'forage_food', ...(deliver ? { autoDeliver: true } : {}) };
     }
     if (['don tui', 'vut do dom', 'vut rac', 'drop junk'].includes(norm)) {
       return { type: 'drop_junk' };
@@ -480,13 +493,21 @@ export class CommandRouter {
         }
       }
 
-      for (const prefix of ['che tao ', 'lam ', 'craft ']) {
+      const WORKSTATION_TARGETS = new Set(['ban che tao', 'crafting_table', 'lo nung', 'furnace', 'smoker', 'ruong', 'chest', 'barrel']);
+      for (const prefix of ['che tao ', 'ghep ', 'ren ', 'lam ', 'craft ']) {
         if (norm.startsWith(prefix)) {
           const rest = norm.slice(prefix.length).trim();
           if (!rest) break;
           const { count, target, needsCount } = parseCountAndTarget(rest, 1);
           if (target && isPlausibleTargetPhrase(target)) {
-            return { type: 'craft', count, target, ...(needsCount ? { needsCount: true } : {}) };
+            const autoDeliver = hasDeliverToOwnerPhrase(raw) && !WORKSTATION_TARGETS.has(target);
+            return {
+              type: 'craft',
+              count,
+              target,
+              ...(needsCount ? { needsCount: true } : {}),
+              ...(autoDeliver ? { autoDeliver: true } : {}),
+            };
           }
         }
       }
@@ -527,13 +548,13 @@ export class CommandRouter {
       }
 
       for (const prefix of [
-        'dua cho toi ', 'dua cho tui ', 'dua cho minh ',
+        'dua cho toi ', 'dua cho tui ', 'dua cho minh ', 'dua cho ban ',
         'dua toi ', 'dua tui ', 'dua minh ',
         'cho toi ', 'cho tui ', 'cho minh ', 'cho xin ',
         'dua ', 'give ',
       ]) {
         if (norm.startsWith(prefix)) {
-          const rest = norm.slice(prefix.length).trim();
+          const rest = norm.slice(prefix.length).replace(/\s+cho\s+[a-z0-9_]{2,16}$/i, '').trim();
           if (!rest) break;
           const { count, target, needsCount } = parseCountAndTarget(rest, 1, { allowAll: true });
           if (target && isPlausibleTargetPhrase(target)) {
@@ -647,7 +668,7 @@ export class CommandRouter {
   }
 
   helpText() {
-    return 'Lệnh: theo tôi, đứng đây, lại đây, đi tới <x y z|điểm>, lưu điểm <tên>, đây là nhà, đây là rương, về nhà, cất đồ, xem rương, lấy từ rương <sl> <đồ>, ngủ, ăn, nhặt đồ chết, lấy <sl> <đồ>, chế tạo <sl> <đồ>, nung <sl> <đồ>, đào hầm [sl], làm ruộng, farm enderman [sl], đưa tôi <sl> <đồ>, bật/tắt đánh, dọn túi, bật web, dọn mặt bằng <file>, xây <file>, trang bị, trạng thái.';
+    return 'Lệnh: theo tôi, đứng đây, lại đây, đi tới <x y z|điểm>, lưu điểm <tên>, đây là nhà, đây là rương, về nhà, cất đồ, xem rương, lấy từ rương <sl> <đồ>, ngủ, thức dậy, ăn, kiếm đồ ăn, nhặt đồ chết, lấy <sl> <đồ>, chế tạo <sl> <đồ>, nung <sl> <đồ>, đào hầm [sl], làm ruộng, farm enderman [sl], đưa tôi <sl> <đồ>, bật/tắt đánh, dọn túi, bật web, dọn mặt bằng <file>, xây <file>, trang bị, trạng thái.';
   }
 }
 

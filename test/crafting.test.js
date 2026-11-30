@@ -486,3 +486,395 @@ test('CraftManager reclaims temporary crafting_table when >24 blocks from home a
   await craftNear.craftItem('wooden_pickaxe', 1);
   assert.deepEqual(near.dug, []);
 });
+
+test('1.21.1 2x2 inventory crafting deadlock guard prevents multi-slot crafting_table hang and resets stranded grid', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const mineflayerPkgPath = req.resolve('mineflayer/package.json');
+  const mfReq = createRequire(mineflayerPkgPath);
+  const reg = mfReq('prismarine-registry')('1.21.1');
+  const Recipe = mfReq('prismarine-recipe')(reg).Recipe;
+  const windows = mfReq('prismarine-windows')('1.21.1');
+  const Item = mfReq('prismarine-item')(reg);
+
+  const inv = windows.createWindow(0, 'minecraft:inventory', 'Inventory');
+  const putInv = (slot, name, count) => {
+    const def = reg.itemsByName[name];
+    inv.updateSlot(slot, new Item(def.id, count, null));
+  };
+  putInv(9, 'birch_log', 10);
+
+  const clientWrites = [];
+  let tablePlacedPos = null;
+  const world = new Map();
+  for (let x = -2; x <= 4; x++) {
+    for (let z = -2; z <= 4; z++) {
+      world.set(`${x},63,${z}`, { name: 'grass_block', type: reg.blocksByName.grass_block.id, position: new Vec3(x, 63, z), boundingBox: 'block' });
+    }
+  }
+  const keyOf = p => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+
+  const bot = new EventEmitter();
+  bot.registry = reg;
+  bot.inventory = inv;
+  bot.currentWindow = null;
+  bot.entity = { position: new Vec3(0.5, 64, 0.5) };
+  bot.entities = {};
+  bot.quickBarSlot = 0;
+  bot.supportFeature = (feat) => feat === 'stateIdUsed';
+  bot._client = {
+    write: (name, data) => {
+      clientWrites.push({ name, data });
+    },
+  };
+  bot._syncWindow = async (win) => {
+    win.emit('updateSlot:0', win.slots[0], win.slots[0]);
+  };
+  bot.findBlock = ({ matching }) => {
+    if (!tablePlacedPos) return null;
+    const ids = Array.isArray(matching) ? matching : [matching];
+    if (ids.includes(reg.blocksByName.crafting_table.id)) {
+      return { name: 'crafting_table', type: reg.blocksByName.crafting_table.id, position: tablePlacedPos };
+    }
+    return null;
+  };
+  bot.blockAt = (p) => world.get(keyOf(p)) ?? { name: 'air', type: 0, position: p, boundingBox: 'empty' };
+  bot.equip = async () => {};
+  bot.placeBlock = async (below, face) => {
+    tablePlacedPos = below.position.offset(face.x, face.y, face.z);
+    world.set(keyOf(tablePlacedPos), { name: 'crafting_table', type: reg.blocksByName.crafting_table.id, position: tablePlacedPos, boundingBox: 'block' });
+    const ctId = reg.itemsByName.crafting_table.id;
+    const ctItem = inv.items().find(i => i.type === ctId);
+    if (ctItem) inv.updateSlot(ctItem.slot, null);
+  };
+  // Simulate 1.21.1 clickWindow waiting on updateSlot:0 for slots 0..4 without server set_slot on intermediate placements
+  bot.clickWindow = async (slot) => {
+    const win = bot.currentWindow || bot.inventory;
+    if (win.type === 'minecraft:inventory' && slot >= 0 && slot <= 4) {
+      await new Promise((resolve) => win.once('updateSlot:0', resolve));
+    }
+  };
+  bot.recipesAll = (id, _m, allowTable) => Recipe.find(id, null).filter(r => !r.requiresTable || allowTable);
+  bot.recipesFor = (id, _m, minCount, table) => Recipe.find(id, null).filter(r => {
+    if (r.requiresTable && !table) return false;
+    const c = Math.ceil((minCount ?? 1) / r.result.count);
+    return r.delta.every(d => inv.count(d.id, d.metadata) + d.count * c >= 0);
+  });
+  bot.craft = async (recipe, times, table) => {
+    if (!table) {
+      // Simulates 2x2 clicks on slots 1, 2, 3, 4 where slot 0 stays empty for slots 1..3
+      await bot.clickWindow(1, 1, 0);
+      await bot.clickWindow(2, 1, 0);
+      await bot.clickWindow(3, 1, 0);
+    }
+    for (const d of recipe.delta) {
+      const cur = inv.count(d.id, null);
+      const next = cur + d.count * times;
+      for (let s = 9; s <= 44; s++) {
+        if (inv.slots[s]?.type === d.id) inv.updateSlot(s, null);
+      }
+      if (next > 0) {
+        const empty = inv.firstEmptySlotRange(9, 45);
+        inv.updateSlot(empty, new Item(d.id, next, null));
+      }
+    }
+  };
+
+  const craft = new CraftManager(bot, {}, { log: () => {} });
+  const res = await craft.craftItem('cúp gỗ', 1);
+  assert.equal(res.name, 'wooden_pickaxe');
+  assert.ok(inv.count(reg.itemsByName.wooden_pickaxe.id, null) >= 1);
+  assert.ok(tablePlacedPos, 'crafting_table should have been crafted and placed');
+  assert.ok(clientWrites.some(w => w.name === 'close_window' && w.data?.windowId === 0), '2x2 windowId=0 must be closed to flush stranded slots');
+});
+
+test('CraftManager._safeCraft detects ghost craft, rescues stranded 2x2 slots, and retries', async () => {
+  const counts = new Map([[17, 2], [38, 0]]);
+  const invSlots = new Array(46).fill(null);
+  invSlots[1] = { type: 17, name: 'birch_log', count: 1, slot: 1 }; // stranded item in 2x2 slot 1
+
+  let craftAttempts = 0;
+  let closeWrites = 0;
+  let syncCalls = 0;
+  const bot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    registry: {
+      blocksByName: { crafting_table: { id: 58 } },
+      itemsByName: { birch_log: { id: 17 }, birch_planks: { id: 38 } },
+    },
+    inventory: {
+      type: 'minecraft:inventory',
+      slots: invSlots,
+      selectedItem: null,
+      count: (id) => counts.get(id) ?? 0,
+      items: () => [{ name: 'birch_log', type: 17, count: counts.get(17) ?? 0 }],
+    },
+    _client: {
+      write: (name, data) => {
+        if (name === 'close_window' && data?.windowId === 0) {
+          closeWrites += 1;
+          invSlots[1] = null;
+        }
+      },
+    },
+    _syncWindow: async () => { syncCalls += 1; },
+    recipesAll: (id) => (id === 38 ? [{ result: { id: 38, count: 4 }, requiresTable: false, delta: [{ id: 17, count: -1 }, { id: 38, count: 4 }] }] : []),
+    recipesFor: (id) => (id === 38 ? [{ result: { id: 38, count: 4 }, requiresTable: false, delta: [{ id: 17, count: -1 }, { id: 38, count: 4 }] }] : []),
+    craft: async () => {
+      craftAttempts += 1;
+      if (craftAttempts === 1) {
+        // Ghost craft: first attempt returns without incrementing output count
+        return;
+      }
+      counts.set(17, (counts.get(17) ?? 0) - 1);
+      counts.set(38, (counts.get(38) ?? 0) + 4);
+    },
+  };
+
+  const craft = new CraftManager(bot, {}, { log: () => {} });
+  const res = await craft.craftItem('birch_planks', 4);
+  assert.equal(res.name, 'birch_planks');
+  assert.equal(craftAttempts, 2);
+  assert.ok(closeWrites >= 2);
+  assert.ok(syncCalls >= 2);
+});
+
+test('_placeUtilityBlock avoids bot hitbox, supports sloped terrain, and clears low foliage when needed', async () => {
+  const keyOf = p => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+  const world = new Map();
+  // Bot at (0.85, 64, 0.5) overlaps (1, 64, 0) horizontally; (-1, 64, 0) has stone at dy=-1 -> blocked;
+  // only valid open spot is (0, 65, 1) (sloped up +1) or foliage-covered spot
+  world.set('1,63,0', { name: 'grass_block', type: 2, position: new Vec3(1, 63, 0), boundingBox: 'block' });
+  world.set('-1,63,0', { name: 'grass_block', type: 2, position: new Vec3(-1, 63, 0), boundingBox: 'block' });
+  world.set('-1,64,0', { name: 'stone', type: 1, position: new Vec3(-1, 64, 0), boundingBox: 'block' });
+  world.set('-1,65,0', { name: 'stone', type: 1, position: new Vec3(-1, 65, 0), boundingBox: 'block' });
+  world.set('0,64,1', { name: 'grass_block', type: 2, position: new Vec3(0, 64, 1), boundingBox: 'block' });
+
+  const placedCoords = [];
+  const bot = {
+    entity: { position: new Vec3(0.85, 64, 0.5) },
+    entities: {},
+    inventory: { items: () => [{ name: 'crafting_table', type: 58, count: 1 }] },
+    blockAt: (p) => world.get(keyOf(p)) ?? { name: 'air', type: 0, position: p, boundingBox: 'empty' },
+    equip: async () => {},
+    placeBlock: async (below, face) => {
+      const target = below.position.offset(face.x, face.y, face.z);
+      placedCoords.push(keyOf(target));
+      world.set(keyOf(target), { name: 'crafting_table', type: 58, position: target, boundingBox: 'block' });
+    },
+  };
+
+  const craft = new CraftManager(bot, {}, { log: () => {} });
+  const blk = await craft._placeUtilityBlock('crafting_table');
+  assert.equal(blk?.name, 'crafting_table');
+  assert.equal(placedCoords[0], '0,65,1', 'Must skip overlapping (1,64,0) and place on valid sloped spot (0,65,1)');
+
+  // Now cover only candidate (1,64,0) with birch_leaves while bot is centered at (0.5, 64, 0.5)
+  const worldLeaves = new Map();
+  worldLeaves.set('1,63,0', { name: 'grass_block', type: 2, position: new Vec3(1, 63, 0), boundingBox: 'block' });
+  worldLeaves.set('1,64,0', { name: 'birch_leaves', type: 18, position: new Vec3(1, 64, 0), boundingBox: 'block' });
+  const dugLeaves = [];
+  const botLeaves = {
+    entity: { position: new Vec3(0.5, 64, 0.5) },
+    entities: {},
+    inventory: { items: () => [{ name: 'crafting_table', type: 58, count: 1 }] },
+    blockAt: (p) => worldLeaves.get(keyOf(p)) ?? { name: 'air', type: 0, position: p, boundingBox: 'empty' },
+    equip: async () => {},
+    dig: async (b) => {
+      dugLeaves.push(keyOf(b.position));
+      worldLeaves.delete(keyOf(b.position));
+    },
+    placeBlock: async (below, face) => {
+      const target = below.position.offset(face.x, face.y, face.z);
+      worldLeaves.set(keyOf(target), { name: 'crafting_table', type: 58, position: target, boundingBox: 'block' });
+    },
+  };
+  const craftLeaves = new CraftManager(botLeaves, {}, { log: () => {} });
+  const blk2 = await craftLeaves._placeUtilityBlock('crafting_table');
+  assert.equal(blk2?.name, 'crafting_table');
+  assert.deepEqual(dugLeaves, ['1,64,0']);
+});
+
+test('birch_logx38 + stickx7 prioritizes birch_planks, resolves planCraftDependencies, and completes full mc_plan_execute stone_pickaxe workflow with 0 food', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { createRequire } = await import('node:module');
+  const { createBotSession } = await import('../src/session.js');
+  const { DEFAULT_CONFIG } = await import('../src/config.js');
+  const { Memory } = await import('../src/memory.js');
+  const { TaskCoordinator } = await import('../src/tasks.js');
+  const { CommandRouter } = await import('../src/commands.js');
+
+  const plan = planCraftDependencies('wooden_pickaxe', 1, [
+    { name: 'birch_log', count: 38 },
+    { name: 'stick', count: 7 },
+  ]);
+  assert.equal(plan.some(s => s.action === 'missing'), false, 'birch_log must satisfy plank dependencies without oak_log');
+  assert.ok(plan.some(s => s.action === 'craft' && s.item === 'birch_planks'));
+  assert.ok(plan.some(s => s.action === 'craft' && s.item === 'crafting_table'));
+  assert.equal(plan.at(-1)?.item, 'wooden_pickaxe');
+
+  const req = createRequire(import.meta.url);
+  const mfReq = createRequire(req.resolve('mineflayer/package.json'));
+  const reg = mfReq('prismarine-registry')('1.21.1');
+  const Recipe = mfReq('prismarine-recipe')(reg).Recipe;
+  const windows = mfReq('prismarine-windows')('1.21.1');
+  const Item = mfReq('prismarine-item')(reg);
+
+  const inv = windows.createWindow(0, 'minecraft:inventory', 'Inventory');
+  const putInv = (slot, name, count) => {
+    const def = reg.itemsByName[name];
+    inv.updateSlot(slot, new Item(def.id, count, null));
+  };
+  // Put 1 cherry_log (first in 1.21.1 recipe list, insufficient for table+pick) alongside 38 birch_log + 7 stick
+  putInv(9, 'birch_log', 38);
+  putInv(10, 'cherry_log', 1);
+  putInv(37, 'stick', 7);
+  putInv(38, 'birch_sapling', 3);
+
+  const keyOf = p => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+  const world = new Map();
+  for (let x = -6; x <= 6; x++) {
+    for (let z = -6; z <= 6; z++) {
+      world.set(`${x},70,${z}`, { name: 'grass_block', type: reg.blocksByName.grass_block.id, position: new Vec3(x, 70, z), boundingBox: 'block' });
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    const sp = new Vec3(2 + i, 71, 0);
+    world.set(keyOf(sp), { name: 'stone', type: reg.blocksByName.stone.id, position: sp, boundingBox: 'block' });
+  }
+
+  const tossedItems = [];
+  const bot = new EventEmitter();
+  bot.username = 'bot_dong_hanh';
+  bot.version = '1.21.1';
+  bot.health = 20;
+  bot.food = 20;
+  bot.isAlive = true;
+  bot.isSleeping = false;
+  bot.game = { dimension: 'overworld' };
+  bot.registry = reg;
+  bot.inventory = inv;
+  bot.currentWindow = null;
+  bot.quickBarSlot = 0;
+  bot.heldItem = null;
+  bot.entity = { position: new Vec3(0.5, 71, 0.5), yaw: 0, pitch: 0, onGround: true, velocity: { x: 0, y: 0, z: 0 }, metadata: { 0: 0 } };
+  bot.entities = {};
+  bot.players = {
+    araslime: { entity: { id: 99, username: 'araslime', position: new Vec3(1.5, 71, 1.5), health: 20 } },
+  };
+  bot.supportFeature = (feat) => feat === 'stateIdUsed';
+  bot._client = { write: () => {} };
+  bot._syncWindow = async (win) => {
+    win.emit('updateSlot:0', win.slots[0], win.slots[0]);
+  };
+  bot.pathfinder = { setMovements: () => {}, setGoal: () => {}, goto: async () => {}, isMoving: () => false };
+  bot.chat = () => {};
+  bot.whisper = () => {};
+  bot.lookAt = async () => {};
+  bot.look = async () => {};
+  bot.stopDigging = () => {};
+  bot.equip = async (item) => { bot.heldItem = item; };
+  bot.blockAt = (p) => world.get(keyOf(p)) ?? { name: 'air', type: 0, position: new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)), boundingBox: 'empty' };
+  bot.findBlock = ({ matching }) => {
+    const ids = Array.isArray(matching) ? matching : [matching];
+    for (const blk of world.values()) {
+      if (typeof matching === 'function' ? matching(blk) : ids.includes(blk.type)) return blk;
+    }
+    return null;
+  };
+  bot.findBlocks = ({ matching }) => {
+    const ids = Array.isArray(matching) ? matching : [matching];
+    const hits = [];
+    for (const blk of world.values()) {
+      if (typeof matching === 'function' ? matching(blk) : ids.includes(blk.type)) {
+        hits.push(blk.position.clone());
+      }
+    }
+    return hits;
+  };
+  bot.placeBlock = async (below, face) => {
+    const target = below.position.offset(face.x, face.y, face.z);
+    const heldName = bot.heldItem?.name ?? 'crafting_table';
+    const blockDef = reg.blocksByName[heldName];
+    world.set(keyOf(target), { name: heldName, type: blockDef.id, position: target, boundingBox: 'block' });
+    const invItem = inv.items().find(i => i.name === heldName);
+    if (invItem) {
+      if (invItem.count > 1) inv.updateSlot(invItem.slot, new Item(invItem.type, invItem.count - 1, null));
+      else inv.updateSlot(invItem.slot, null);
+    }
+  };
+  bot.collectBlock = {
+    collect: async (blk) => {
+      world.delete(keyOf(blk.position));
+      const cobbleDef = reg.itemsByName.cobblestone;
+      const cur = inv.items().find(i => i.type === cobbleDef.id);
+      if (cur) inv.updateSlot(cur.slot, new Item(cobbleDef.id, cur.count + 1, null));
+      else inv.updateSlot(inv.firstEmptySlotRange(9, 45), new Item(cobbleDef.id, 1, null));
+    },
+  };
+  bot.toss = async (type, _meta, count) => {
+    const entry = inv.items().find(i => i.type === type);
+    if (entry) {
+      tossedItems.push({ name: entry.name, count });
+      if (entry.count > count) inv.updateSlot(entry.slot, new Item(type, entry.count - count, null));
+      else inv.updateSlot(entry.slot, null);
+    }
+  };
+  bot.recipesAll = (id, _m, allowTable) => Recipe.find(id, null).filter(r => !r.requiresTable || allowTable);
+  bot.recipesFor = (id, _m, minCount, table) => Recipe.find(id, null).filter(r => {
+    if (r.requiresTable && !table) return false;
+    const c = Math.ceil((minCount ?? 1) / r.result.count);
+    return r.delta.every(d => inv.count(d.id, d.metadata) + d.count * c >= 0);
+  });
+  bot.craft = async (recipe, times) => {
+    for (const d of recipe.delta) {
+      const cur = inv.count(d.id, null);
+      const next = cur + d.count * times;
+      for (let s = 9; s <= 44; s++) {
+        if (inv.slots[s]?.type === d.id) inv.updateSlot(s, null);
+      }
+      if (next > 0) {
+        const empty = inv.firstEmptySlotRange(9, 45);
+        inv.updateSlot(empty, new Item(d.id, next, null));
+      }
+    }
+  };
+
+  const memory = new Memory({ autoSaveMs: 0 });
+  const tasks = new TaskCoordinator({ log: () => {} });
+  const inboxState = { seq: 0, items: [] };
+  const fakeDash = {};
+  const session = createBotSession(
+    {
+      ...DEFAULT_CONFIG,
+      dashboard: { enabled: false, host: '127.0.0.1', port: 0 },
+      combat: { ...DEFAULT_CONFIG.combat, enabled: false },
+      survival: { requireFood: true, minFoodPoints: 20 },
+    },
+    { llm: {}, memory, tasks, inboxState, router: new CommandRouter(), externalDashboard: fakeDash, createBotFn: () => bot, loadPlugins: false }
+  );
+
+  try {
+    bot.emit('spawn');
+    const planRes = await fakeDash.onPlanExecute({
+      goal: 'Ghép ván gỗ, bàn chế tạo, cúp gỗ, đào đá làm cúp đá cho araslime',
+      steps: [
+        { type: 'command', command: 'chế tạo 8 birch_planks' },
+        { type: 'command', command: 'chế tạo crafting_table' },
+        { type: 'command', command: 'chế tạo wooden_pickaxe' },
+        { type: 'command', command: 'đào 3 stone' },
+        { type: 'command', command: 'chế tạo stone_pickaxe' },
+        { type: 'command', command: 'đưa stone_pickaxe cho araslime' },
+      ],
+      wait: true,
+    });
+    assert.equal(planRes.ok, true, `Plan failed: ${JSON.stringify(planRes)}`);
+    assert.equal(planRes.completedSteps.length, 6);
+    assert.equal(inv.count(reg.itemsByName.cherry_log.id, null), 1, 'scarce cherry_log must remain untouched when birch_logx38 is abundant');
+    assert.ok(inv.count(reg.itemsByName.wooden_pickaxe.id, null) >= 1, 'wooden_pickaxe should be crafted');
+    assert.deepEqual(tossedItems, [{ name: 'stone_pickaxe', count: 1 }], 'stone_pickaxe should be delivered to araslime');
+  } finally {
+    await session.cleanup();
+  }
+});

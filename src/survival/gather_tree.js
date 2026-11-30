@@ -13,6 +13,12 @@ import {
   sleep,
   toVec3,
 } from './constants.js';
+import {
+  ensureAndEquipToolForBlock,
+  findBestToolInInventory,
+  getToolTierRank,
+  pickCraftableToolName,
+} from './tool_helper.js';
 
 const MAX_TREE_PILLAR_HEIGHT = 14;
 const UNSAFE_PILLAR_GROUND_NAMES = new Set([
@@ -410,12 +416,12 @@ export async function digReachableTreeLog(ctx, block, signal, isPaused) {
     const refreshed = ctx.bot.blockAt(block.position);
     if (!refreshed || refreshed.type === 0) return 'already_gone';
 
-    if (ctx.bot.tool?.equipForBlock) {
-      await raceTimeout(
-        ctx.bot.tool.equipForBlock(refreshed, { requireHarvest: false, getFromChest: false }),
-        ctx._timeouts.equipMs
-      ).catch(() => {});
-    }
+    await ensureAndEquipToolForBlock(ctx.bot, refreshed, {
+      crafting: ctx.crafting,
+      signal,
+      allowAutoCraft: false,
+      equipMs: ctx._timeouts.equipMs,
+    });
     const digPos = ctx.bot.entity.position;
     const digFace = chooseDigFace(digPos, refreshed.position, eyeHeight);
     if (typeof ctx.bot.lookAt === 'function') {
@@ -559,12 +565,12 @@ async function digInPlaceTreeLog(ctx, block, pillarKeys, signal, isPaused) {
     if (!refreshed || refreshed.type === 0) return 'already_gone';
     if (!isWithinDigReach(ctx.bot.entity.position, refreshed.position, eyeHeight)) return 'unreachable';
 
-    if (ctx.bot.tool?.equipForBlock) {
-      await raceTimeout(
-        ctx.bot.tool.equipForBlock(refreshed, { requireHarvest: false, getFromChest: false }),
-        ctx._timeouts.equipMs
-      ).catch(() => {});
-    }
+    await ensureAndEquipToolForBlock(ctx.bot, refreshed, {
+      crafting: ctx.crafting,
+      signal,
+      allowAutoCraft: false,
+      equipMs: ctx._timeouts.equipMs,
+    });
     const bx = Math.floor(refreshed.position.x);
     const by = Math.floor(refreshed.position.y);
     const bz = Math.floor(refreshed.position.z);
@@ -619,9 +625,9 @@ async function pillarUpOneBlock(ctx, px, pz, seedBlock, pillarKeys, pillarStack,
   const curY = Math.floor(bot.entity.position.y);
   let dugLogs = 0;
 
-  if (Math.hypot(bot.entity.position.x - (px + 0.5), bot.entity.position.z - (pz + 0.5)) > 0.55) {
+  if (Math.hypot(bot.entity.position.x - (px + 0.5), bot.entity.position.z - (pz + 0.5)) > 0.28) {
     try {
-      await ctx._gotoWithTimeout(new goals.GoalNear(px + 0.5, curY, pz + 0.5, 0.25), { signal, isPaused });
+      await ctx._gotoWithTimeout(new goals.GoalNear(px + 0.5, curY, pz + 0.5, 0.2), { signal, isPaused });
     } catch (err) {
       if (signal?.aborted) throw new Error('Đã hủy');
       if ((err.name === 'GoalChanged' || err.name === 'PathStopped') && isPaused?.()) throw err;
@@ -633,17 +639,23 @@ async function pillarUpOneBlock(ctx, px, pz, seedBlock, pillarKeys, pillarStack,
     return { placed: false, dugLogs };
   }
 
-  const clearPosList = [
-    new Vec3(px, curY, pz),
-    new Vec3(px, curY + 1, pz),
-    new Vec3(px, curY + 2, pz),
-  ];
+  const clearPosList = [];
+  const clearSeen = new Set();
+  const addClearPos = (cx, cy, cz) => {
+    const k = `${cx},${cy},${cz}`;
+    if (clearSeen.has(k)) return;
+    clearSeen.add(k);
+    clearPosList.push(new Vec3(cx, cy, cz));
+  };
+  addClearPos(px, curY, pz);
+  addClearPos(px, curY + 1, pz);
+  addClearPos(px, curY + 2, pz);
   const bxPos = bot.entity.position.x;
   const bzPos = bot.entity.position.z;
-  for (const hx of [Math.floor(bxPos - 0.29), Math.floor(bxPos + 0.29)]) {
-    for (const hz of [Math.floor(bzPos - 0.29), Math.floor(bzPos + 0.29)]) {
-      if (hx === px && hz === pz) continue;
-      clearPosList.push(new Vec3(hx, curY + 2, hz));
+  for (const hx of [Math.floor(bxPos - 0.32), Math.floor(bxPos + 0.32)]) {
+    for (const hz of [Math.floor(bzPos - 0.32), Math.floor(bzPos + 0.32)]) {
+      addClearPos(hx, curY + 1, hz);
+      addClearPos(hx, curY + 2, hz);
     }
   }
 
@@ -673,9 +685,19 @@ async function pillarUpOneBlock(ctx, px, pz, seedBlock, pillarKeys, pillarStack,
     }
   }
 
-  const ceiling = bot.blockAt(new Vec3(px, curY + 2, pz));
-  if (ceiling && ceiling.type !== 0 && ceiling.boundingBox !== 'empty') {
-    return { placed: false, dugLogs };
+  const ceilingCells = [new Vec3(px, curY + 2, pz)];
+  const livePos = bot.entity.position;
+  for (const hx of [Math.floor(livePos.x - 0.3), Math.floor(livePos.x + 0.3)]) {
+    for (const hz of [Math.floor(livePos.z - 0.3), Math.floor(livePos.z + 0.3)]) {
+      if (hx === px && hz === pz) continue;
+      ceilingCells.push(new Vec3(hx, curY + 2, hz));
+    }
+  }
+  for (const cellPos of ceilingCells) {
+    const ceiling = bot.blockAt(cellPos);
+    if (ceiling && ceiling.type !== 0 && ceiling.boundingBox !== 'empty') {
+      return { placed: false, dugLogs };
+    }
   }
 
   const item = pickTreePillarItem(bot);
@@ -683,12 +705,6 @@ async function pillarUpOneBlock(ctx, px, pz, seedBlock, pillarKeys, pillarStack,
 
   if (typeof bot.equip === 'function') {
     await raceTimeout(bot.equip(item, 'hand'), ctx._timeouts.equipMs).catch(() => {});
-  }
-  if (typeof bot.lookAt === 'function') {
-    await raceTimeout(
-      bot.lookAt(new Vec3(px + 0.5, curY, pz + 0.5), true),
-      ctx._timeouts.lookMs
-    ).catch(() => {});
   }
 
   const pingMs = getPillarPingMs(ctx);
@@ -700,23 +716,37 @@ async function pillarUpOneBlock(ctx, px, pz, seedBlock, pillarKeys, pillarStack,
     : (ctx._timeouts.pillarSettleMs ?? 80);
 
   const targetPos = new Vec3(px, curY, pz);
+  const aimDownPos = new Vec3(px + 0.5, curY, pz + 0.5);
   for (let attempt = 0; attempt < 2; attempt++) {
     await waitIfPaused(signal, isPaused);
+    if (typeof bot.lookAt === 'function') {
+      const usePhysicsLook = Boolean(bot._client) && attempt === 0;
+      await raceTimeout(
+        bot.lookAt(aimDownPos, !usePhysicsLook),
+        usePhysicsLook ? Math.min(250, ctx._timeouts.lookMs) : ctx._timeouts.lookMs
+      ).catch(() => {});
+    }
     try {
       bot.setControlState?.('jump', true);
       if (bot._client) {
         const deadline = Date.now() + jumpMs;
-        while (Date.now() < deadline && bot.entity.position.y < curY + 1.0) {
+        while (Date.now() < deadline && bot.entity.position.y < curY + 1.02) {
           if (signal?.aborted) throw new Error('Đã hủy');
-          await sleep(20);
+          await sleep(10);
         }
       } else if (jumpMs > 0) {
         await sleep(Math.min(25, jumpMs));
       }
 
-      if (bot.entity.position.y >= curY + 1.0 || !bot._client) {
+      if (bot.entity.position.y >= (bot._client ? curY + 1.02 : curY + 1.0) || !bot._client) {
+        const placePromise = typeof bot._placeBlockWithOptions === 'function'
+          ? bot._placeBlockWithOptions(refBlock, new Vec3(0, 1, 0), {
+              forceLook: attempt === 0 ? 'ignore' : true,
+              swingArm: 'right',
+            })
+          : bot.placeBlock(refBlock, new Vec3(0, 1, 0));
         await raceTimeout(
-          bot.placeBlock(refBlock, new Vec3(0, 1, 0)),
+          placePromise,
           ctx._timeouts.placeMs ?? 1500
         );
       }
@@ -779,12 +809,12 @@ async function teardownTreePillar(ctx, pillarStack, pillarKeys, signal, isPaused
       }
     }
 
-    if (ctx.bot.tool?.equipForBlock) {
-      await raceTimeout(
-        ctx.bot.tool.equipForBlock(blk, { requireHarvest: false, getFromChest: false }),
-        ctx._timeouts.equipMs
-      ).catch(() => {});
-    }
+    await ensureAndEquipToolForBlock(ctx.bot, blk, {
+      crafting: ctx.crafting,
+      signal,
+      allowAutoCraft: false,
+      equipMs: ctx._timeouts.equipMs,
+    });
     if (typeof ctx.bot.lookAt === 'function') {
       await raceTimeout(
         ctx.bot.lookAt(new Vec3(p.x + 0.5, p.y + 1.0, p.z + 0.5), true),
@@ -858,8 +888,8 @@ async function chopElevatedLogsWithPillar(
   }
 
   const pillarPingMs = getPillarPingMs(ctx);
-  const centerTol = pillarPingMs >= 60 ? 0.32 : 0.7;
-  const centerGoalRange = pillarPingMs >= 60 ? 0.25 : 0.35;
+  const centerTol = pillarPingMs >= 60 ? 0.25 : 0.28;
+  const centerGoalRange = 0.2;
   if (
     Math.hypot(ctx.bot.entity.position.x - (px + 0.5), ctx.bot.entity.position.z - (pz + 0.5)) > centerTol ||
     Math.abs(ctx.bot.entity.position.y - groundY) > 0.6
@@ -874,7 +904,8 @@ async function chopElevatedLogsWithPillar(
     }
   }
 
-  if (Math.hypot(ctx.bot.entity.position.x - (px + 0.5), ctx.bot.entity.position.z - (pz + 0.5)) > 1.2) {
+  const maxStartOffset = ctx.bot._client ? 0.48 : 1.2;
+  if (Math.hypot(ctx.bot.entity.position.x - (px + 0.5), ctx.bot.entity.position.z - (pz + 0.5)) > maxStartOffset) {
     return { collected: 0, attempted: false, lastPos };
   }
 
@@ -952,6 +983,18 @@ export async function chopWholeTree(ctx, seedPos, ids, targetText, skipped, sign
     typeof ctx.bot.dig === 'function' &&
     typeof ctx.bot.pathfinder?.goto === 'function'
   );
+  const curAxe = findBestToolInInventory(ctx.bot, 'axe');
+  const curAxeRank = getToolTierRank(curAxe);
+  if (ctx.crafting?.craftItem && curAxeRank < 5) {
+    const invNow = ctx.bot.inventory?.items?.() ?? [];
+    const axeName = pickCraftableToolName('axe', invNow, {
+      bot: ctx.bot,
+      minTierRank: curAxeRank + 1,
+    });
+    if (axeName) {
+      await ctx.crafting.craftItem(axeName, 1, signal).catch(() => {});
+    }
+  }
   const knownCoords = [...initialCluster];
   const knownKeys = new Set(initialCluster.map(posKey));
   const pillarKeys = new Set();
@@ -1051,6 +1094,33 @@ export async function chopWholeTree(ctx, seedPos, ids, targetText, skipped, sign
           dugDirectly++;
           if (dugDirectly % 12 === 0) {
             await ctx._collectNearbyItemDrops([seedPos, lastPos], signal, isPaused);
+          }
+          const midAxe = findBestToolInInventory(ctx.bot, 'axe');
+          const midAxeRank = getToolTierRank(midAxe);
+          if (
+            initialCluster.length >= 10 &&
+            dugDirectly === 5 &&
+            ctx.crafting?.craftItem &&
+            midAxeRank < 5
+          ) {
+            await ctx._collectNearbyItemDrops([seedPos, lastPos], signal, isPaused);
+            const invAfter = ctx.bot.inventory?.items?.() ?? [];
+            const axeName = pickCraftableToolName('axe', invAfter, {
+              bot: ctx.bot,
+              minTierRank: midAxeRank + 1,
+            });
+            if (axeName) {
+              const plankEq = invAfter.reduce((s, it) => {
+                const n = String(it?.name ?? '').toLowerCase();
+                const c = it?.count ?? 1;
+                if (n.endsWith('_planks')) return s + c;
+                if (isTreeLogName(n)) return s + c * 4;
+                return s;
+              }, 0);
+              if (!axeName.startsWith('wooden_') || plankEq >= 16) {
+                await ctx.crafting.craftItem(axeName, 1, signal).catch(() => {});
+              }
+            }
           }
         }
       } else if (res === 'too_high') {

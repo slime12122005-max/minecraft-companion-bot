@@ -253,4 +253,13 @@ test('strips Vietnamese indefinite quantifiers, unit classifiers, and particles 
   assert.equal(router.parse('đào kiểu gì mới có kim cương').type, 'unknown');
   assert.equal(router.parse('tìm mãi chẳng thấy sắt').type, 'unknown');
   assert.equal(router.parse('làm thế thì lâu lắm').type, 'unknown');
+
+  // Crafting & delivery phrasing used by mc_plan_execute and players
+  assert.deepEqual(router.parse('ghép 8 birch_planks'), { type: 'craft', count: 8, target: 'birch_planks' });
+  assert.deepEqual(router.parse('chế tạo crafting_table'), { type: 'craft', count: 1, target: 'crafting_table' });
+  assert.deepEqual(router.parse('chế tạo wooden_pickaxe'), { type: 'craft', count: 1, target: 'wooden_pickaxe' });
+  assert.deepEqual(router.parse('đưa stone_pickaxe cho araslime'), { type: 'give', count: 1, target: 'stone_pickaxe' });
+  assert.deepEqual(router.parse('đưa cúp đá cho araslime'), { type: 'give', count: 1, target: 'cup da' });
+  assert.deepEqual(resolveCandidateNames('cúp đá'), ['stone_pickaxe']);
+  assert.equal(resolveCraftName('ván gỗ bạch dương'), 'birch_planks');
 });

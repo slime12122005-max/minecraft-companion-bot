@@ -28,6 +28,7 @@ import { CompanionManager } from '../companion.js';
 import { WorkScratchpad } from '../scratchpad.js';
 import { attachFabricModCompat } from './fabric_compat.js';
 import { resolveCandidateNames } from '../survival/index.js';
+import { ActionLedger } from '../action_ledger.js';
 
 export function createBotSession(config, { llm, memory, tasks, router, logger = null, createBotFn = createBot, loadPlugins = true, onConnect = null, externalDashboard = null, inboxState = null, sessionId = null } = {}) {
   const logFor = (tag) => (logger ? logger.scoped(tag) : (...a) => console.log(`[${tag}]`, ...a));
@@ -81,6 +82,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
 
   const stateMachine = new BotStateMachine();
   const watchdog = new HealthWatchdog();
+  const actionLedger = new ActionLedger();
   const isTemporarilyNeeded = (itemName) => {
     const activeTask = tasks?.active?.task;
     if (!activeTask) return false;
@@ -117,6 +119,8 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
   const survival = new SurvivalManager(bot, config, { memory, home, crafting, log: logFor('survival') });
   const mining = new MiningFarmingManager(bot, config, {
     log: logFor('work'),
+    memory,
+    crafting,
     ensurePickaxe: (tier, sig) => survival.ensurePickaxe(tier, sig),
     isPaused: isWorkPaused,
     isInterrupted: isWorkInterrupted,
@@ -219,6 +223,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     macros: null,
     stateMachine,
     watchdog,
+    actionLedger,
     fabricCompat,
     externalDashboard,
     dashboard: null,
@@ -261,6 +266,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     onControl: bridge.onControl,
     onInventoryAction: bridge.onInventoryAction,
     onGetNearby: bridge.getNearby,
+    onGetOptions: bridge.getOptions,
     getInbox: bridge.getInbox,
     onSay: bridge.onSay,
     onMacro: bridge.onMacro,
@@ -277,6 +283,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     externalDashboard.onControl = bridge.onControl;
     externalDashboard.onInventoryAction = bridge.onInventoryAction;
     externalDashboard.onGetNearby = bridge.getNearby;
+    externalDashboard.onGetOptions = bridge.getOptions;
     externalDashboard.getInbox = bridge.getInbox;
     externalDashboard.onSay = bridge.onSay;
     externalDashboard.onMacro = bridge.onMacro;
@@ -307,6 +314,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     dashboard,
     stateMachine,
     watchdog,
+    actionLedger,
     companion,
     scratchpad,
     state,

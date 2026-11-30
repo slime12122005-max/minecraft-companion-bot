@@ -1,3 +1,5 @@
+import { Vec3 } from 'vec3';
+
 const ARMOR_SLOTS = ['head', 'torso', 'legs', 'feet'];
 const ARMOR_SLOT_INDEX = { head: 5, torso: 6, legs: 7, feet: 8 };
 const OFF_HAND_SLOT = 45;
@@ -537,11 +539,20 @@ export class EquipmentManager {
       }
     } else {
       const hasOffHandProtection = offHandName === 'shield' || offHandName === 'totem_of_undying';
-      if (shield && !hasOffHandProtection) {
-        try {
-          await this.bot.equip(shield, 'off-hand');
-        } catch (error) {
-          this.log(`Could not equip shield: ${error.message}`);
+      if (!hasOffHandProtection) {
+        if (shield) {
+          try {
+            await this.bot.equip(shield, 'off-hand');
+          } catch (error) {
+            this.log(`Could not equip shield: ${error.message}`);
+          }
+        } else if (totem) {
+          try {
+            await this.bot.equip(totem, 'off-hand');
+            this.log('Equipped totem_of_undying (off-hand protection)');
+          } catch (error) {
+            this.log(`Could not equip totem: ${error.message}`);
+          }
         }
       }
     }
@@ -684,7 +695,10 @@ export class EquipmentManager {
       return { action: name === 'bow' ? 'drop' : (hasChestAvailable ? 'store' : 'drop'), urgentKeep: false, reason: `duplicate_${name}` };
     }
 
-    // 2. Edible food triage
+    // 2. Edible food triage (always preserve golden apples for emergency healing)
+    if (name === 'golden_apple' || name === 'enchanted_golden_apple') {
+      return { action: 'keep', urgentKeep: true, reason: 'emergency_heal_item' };
+    }
     if (EDIBLE_FOOD_ITEMS.has(name)) {
       const totalFood = countOf((n) => EDIBLE_FOOD_ITEMS.has(n));
       const keepFoodTarget = Math.max(24, Number(this.config.inventory?.keepFood ?? 16));
@@ -834,7 +848,7 @@ export class EquipmentManager {
             const x = Math.floor(bp.x + sx * dist);
             const z = Math.floor(bp.z + sz * dist);
             for (const dy of [0, -1]) {
-              const blk = this.bot.blockAt({ x, y: Math.floor(bp.y) + dy, z });
+              const blk = this.bot.blockAt(new Vec3(x, Math.floor(bp.y) + dy, z));
               if (blk && hazardRe.test(String(blk.name ?? '').toLowerCase())) return false;
             }
           }
@@ -1079,6 +1093,7 @@ export class EquipmentManager {
     const pickaxeRank = bestOwnedRank((n) => n.endsWith('_pickaxe'), held);
     const swordRank = bestOwnedRank((n) => n.endsWith('_sword'), held);
     const axeRank = bestOwnedRank((n) => n.endsWith('_axe'), held);
+    const shovelRank = bestOwnedRank((n) => n.endsWith('_shovel'), held);
     const hasShield = itemName(this._offHandItem()) === 'shield' || items.some((i) => itemName(i) === 'shield');
 
     const inNether = String(this.bot.game?.dimension ?? '').toLowerCase().includes('nether');
@@ -1097,7 +1112,23 @@ export class EquipmentManager {
       };
     }
 
-    // 1. Iron pickaxe unlocks diamond/gold/redstone mining; stone pickaxe unlocks iron; wooden pickaxe starts stone mining.
+    const armorSlotRank = (slot) => {
+      const equipped = this._equippedSlot(slot);
+      return bestOwnedRank((n) => slotForArmor(n) === slot, equipped ? [equipped] : []);
+    };
+    const fuel = countOf((n) => n === 'coal' || n === 'charcoal' || n.endsWith('_planks') || n === 'planks' || n.endsWith('_log'));
+    const hasFurnaceItem = countOf((n) => n === 'furnace' || n === 'blast_furnace') >= 1;
+    const furnaceStone = countOf((n) => n === 'cobblestone' || n === 'cobbled_deepslate' || n === 'blackstone');
+    const furnaceIds = ['furnace', 'blast_furnace'].map((n) => this.bot.registry?.blocksByName?.[n]?.id).filter(Boolean);
+    const hasNearbyFurnace = (!hasFurnaceItem && furnaceStone < 8 && furnaceIds.length > 0 && typeof this.bot.findBlock === 'function')
+      ? Boolean(this.bot.findBlock({ matching: furnaceIds, maxDistance: 16 }))
+      : false;
+    const canFurnace = hasFurnaceItem || furnaceStone >= 8 || hasNearbyFurnace;
+
+    // 1. Pickaxe (Highest Priority across diamond -> iron -> stone -> wooden).
+    if (pickaxeRank < MATERIAL_RANK.diamond && diamonds >= 3 && canGetSticks(2)) {
+      return { action: 'craft', item: 'diamond_pickaxe', count: 1, tier: MATERIAL_RANK.diamond, material: 'diamond', reason: 'ưu tiên nâng cấp cúp kim cương' };
+    }
     if (pickaxeRank < MATERIAL_RANK.iron && ironIngots >= 3 && canGetSticks(2)) {
       return { action: 'craft', item: 'iron_pickaxe', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'rèn cúp sắt để đào được quặng quý' };
     }
@@ -1108,7 +1139,7 @@ export class EquipmentManager {
       return { action: 'craft', item: 'wooden_pickaxe', count: 1, tier: MATERIAL_RANK.wooden, material: 'planks', reason: 'làm cúp gỗ để bắt đầu đào đá và than' };
     }
 
-    // 2. Primary melee weapon: diamond_sword -> iron_sword -> stone_sword.
+    // 2. Sword (2nd Priority).
     if (swordRank < MATERIAL_RANK.diamond && diamonds >= 2 && canGetSticks(1)) {
       return { action: 'craft', item: 'diamond_sword', count: 1, tier: MATERIAL_RANK.diamond, material: 'diamond', reason: 'rèn kiếm kim cương' };
     }
@@ -1119,23 +1150,37 @@ export class EquipmentManager {
       return { action: 'craft', item: 'stone_sword', count: 1, tier: MATERIAL_RANK.stone, material: 'cobblestone', reason: 'làm kiếm đá tự vệ' };
     }
 
-    // 3. Shield for blocking creeper/skeleton/melee hits.
+    // 2b. Smelt iron immediately if pickaxe or sword is still below iron tier.
+    if ((pickaxeRank < MATERIAL_RANK.iron || swordRank < MATERIAL_RANK.iron) && fuel >= 1 && canFurnace) {
+      if (rawIron >= 2) {
+        return { action: 'smelt', item: 'iron_ingot', input: 'raw_iron', count: Math.min(rawIron, 16), tier: MATERIAL_RANK.iron, material: 'raw_iron', reason: 'nung sắt thô để rèn đồ sắt' };
+      }
+      if (ironOre >= 2) {
+        return { action: 'smelt', item: 'iron_ingot', input: 'iron_ore', count: Math.min(ironOre, 16), tier: MATERIAL_RANK.iron, material: 'iron_ore', reason: 'nung quặng sắt để rèn đồ sắt' };
+      }
+    }
+
+    // 3. Axe (3rd Priority).
+    if (axeRank < MATERIAL_RANK.diamond && diamonds >= 3 && canGetSticks(2)) {
+      return { action: 'craft', item: 'diamond_axe', count: 1, tier: MATERIAL_RANK.diamond, material: 'diamond', reason: 'rèn rìu kim cương chặt cây nhanh' };
+    }
+    if (axeRank < MATERIAL_RANK.iron && ironIngots >= 3 && canGetSticks(2)) {
+      return { action: 'craft', item: 'iron_axe', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'rèn rìu sắt chặt cây cho nhanh' };
+    }
+    if (axeRank < MATERIAL_RANK.stone && cobble >= 3 && canGetSticks(2)) {
+      return { action: 'craft', item: 'stone_axe', count: 1, tier: MATERIAL_RANK.stone, material: 'cobblestone', reason: 'làm rìu đá chặt cây cho nhanh' };
+    }
+
+    // 4. Shield, bucket, and Armor (4th Priority: chestplate -> leggings -> helmet -> boots).
     if (!hasShield && ironIngots >= 1 && woodUnits >= 6) {
       return { action: 'craft', item: 'shield', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'làm khiên chắn sát thương' };
     }
-
-    // 3b. Empty bucket for water MLG and lava defense once core iron tools/shield are secured.
     if (pickaxeRank >= MATERIAL_RANK.iron && swordRank >= MATERIAL_RANK.iron && hasShield && !hasBucket && ironIngots >= 3) {
       return { action: 'craft', item: 'bucket', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'rèn xô sắt múc nước hộ thân' };
     }
 
-    // 4. Armor upgrades by highest protection per slot: chestplate -> leggings -> helmet -> boots.
     for (const spec of ARMOR_UPGRADE_SPECS) {
-      const equipped = this._equippedSlot(spec.slot);
-      const slotRank = bestOwnedRank(
-        (n) => slotForArmor(n) === spec.slot,
-        equipped ? [equipped] : []
-      );
+      const slotRank = armorSlotRank(spec.slot);
       if (slotRank < MATERIAL_RANK.diamond && diamonds >= spec.cost) {
         return {
           action: 'craft',
@@ -1160,28 +1205,13 @@ export class EquipmentManager {
       }
     }
 
-    // 5. Diamond pickaxe once weapon/armor upgrades for current diamonds are covered.
-    if (pickaxeRank < MATERIAL_RANK.diamond && diamonds >= 3 && canGetSticks(2)) {
-      return { action: 'craft', item: 'diamond_pickaxe', count: 1, tier: MATERIAL_RANK.diamond, material: 'diamond', reason: 'nâng cấp cúp kim cương' };
-    }
-
-    // 6. Smelt raw iron or iron ore if any armor/weapon slot is still below iron AND a furnace is usable/craftable.
+    // 4b. Smelt raw iron or iron ore if axe/shield/armor still need iron.
     const needsIronGear =
-      swordRank < MATERIAL_RANK.iron ||
       pickaxeRank < MATERIAL_RANK.iron ||
+      swordRank < MATERIAL_RANK.iron ||
+      axeRank < MATERIAL_RANK.iron ||
       !hasShield ||
-      ARMOR_UPGRADE_SPECS.some((spec) => {
-        const equipped = this._equippedSlot(spec.slot);
-        return bestOwnedRank((n) => slotForArmor(n) === spec.slot, equipped ? [equipped] : []) < MATERIAL_RANK.iron;
-      });
-    const fuel = countOf((n) => n === 'coal' || n === 'charcoal' || n.endsWith('_planks') || n === 'planks' || n.endsWith('_log'));
-    const hasFurnaceItem = countOf((n) => n === 'furnace' || n === 'blast_furnace') >= 1;
-    const furnaceStone = countOf((n) => n === 'cobblestone' || n === 'cobbled_deepslate' || n === 'blackstone');
-    const furnaceIds = ['furnace', 'blast_furnace'].map((n) => this.bot.registry?.blocksByName?.[n]?.id).filter(Boolean);
-    const hasNearbyFurnace = (!hasFurnaceItem && furnaceStone < 8 && furnaceIds.length > 0 && typeof this.bot.findBlock === 'function')
-      ? Boolean(this.bot.findBlock({ matching: furnaceIds, maxDistance: 16 }))
-      : false;
-    const canFurnace = hasFurnaceItem || furnaceStone >= 8 || hasNearbyFurnace;
+      ARMOR_UPGRADE_SPECS.some((spec) => armorSlotRank(spec.slot) < MATERIAL_RANK.iron);
     if (needsIronGear && fuel >= 1 && canFurnace) {
       if (rawIron >= 2) {
         return { action: 'smelt', item: 'iron_ingot', input: 'raw_iron', count: Math.min(rawIron, 16), tier: MATERIAL_RANK.iron, material: 'raw_iron', reason: 'nung sắt thô để rèn đồ sắt' };
@@ -1191,15 +1221,46 @@ export class EquipmentManager {
       }
     }
 
-    // 7. Upgrade axe for faster tree chopping after core armor/pick/sword priorities.
-    if (axeRank < MATERIAL_RANK.iron && !needsIronGear && ironIngots >= 3 && canGetSticks(2)) {
-      return { action: 'craft', item: 'iron_axe', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'rèn rìu sắt chặt cây cho nhanh' };
+    // 5. Shovel (5th Priority) after core gear.
+    const needsDiamondCore =
+      pickaxeRank < MATERIAL_RANK.diamond ||
+      swordRank < MATERIAL_RANK.diamond ||
+      axeRank < MATERIAL_RANK.diamond ||
+      ARMOR_UPGRADE_SPECS.some((spec) => armorSlotRank(spec.slot) < MATERIAL_RANK.diamond);
+    if (shovelRank < MATERIAL_RANK.diamond && !needsDiamondCore && diamonds >= 1 && canGetSticks(2)) {
+      return { action: 'craft', item: 'diamond_shovel', count: 1, tier: MATERIAL_RANK.diamond, material: 'diamond', reason: 'rèn xẻng kim cương' };
     }
-    if (axeRank < MATERIAL_RANK.stone && cobble >= 3 && canGetSticks(2)) {
-      return { action: 'craft', item: 'stone_axe', count: 1, tier: MATERIAL_RANK.stone, material: 'cobblestone', reason: 'làm rìu đá chặt cây cho nhanh' };
+    if (shovelRank < MATERIAL_RANK.iron && !needsIronGear && ironIngots >= 1 && canGetSticks(2)) {
+      return { action: 'craft', item: 'iron_shovel', count: 1, tier: MATERIAL_RANK.iron, material: 'iron_ingot', reason: 'rèn xẻng sắt xúc đất cát cho nhanh' };
+    }
+    if (shovelRank < MATERIAL_RANK.stone && cobble >= 1 && canGetSticks(2)) {
+      return { action: 'craft', item: 'stone_shovel', count: 1, tier: MATERIAL_RANK.stone, material: 'cobblestone', reason: 'làm xẻng đá xúc đất cát cho nhanh' };
     }
 
     return null;
+  }
+
+  hasFullDiamondGear() {
+    const items = this.inventoryItems;
+    const held = this.bot.heldItem ? [this.bot.heldItem] : [];
+    const bestOwnedRank = (predicate, extraItems = []) => {
+      let best = 0;
+      for (const item of [...items, ...extraItems]) {
+        if (item && predicate(itemName(item))) {
+          best = Math.max(best, rank(item));
+        }
+      }
+      return best;
+    };
+    if (bestOwnedRank((n) => n.endsWith('_pickaxe'), held) < MATERIAL_RANK.diamond) return false;
+    if (bestOwnedRank((n) => n.endsWith('_sword'), held) < MATERIAL_RANK.diamond) return false;
+    if (bestOwnedRank((n) => n.endsWith('_axe'), held) < MATERIAL_RANK.diamond) return false;
+    for (const spec of ARMOR_UPGRADE_SPECS) {
+      const equipped = this._equippedSlot(spec.slot);
+      const slotRank = bestOwnedRank((n) => slotForArmor(n) === spec.slot, equipped ? [equipped] : []);
+      if (slotRank < MATERIAL_RANK.diamond) return false;
+    }
+    return true;
   }
 }
 

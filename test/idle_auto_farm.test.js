@@ -318,3 +318,25 @@ test('auto_farm_on / auto_farm_off commands and owner leash > 28m control backgr
     await session.cleanup();
   }
 });
+
+test('findSafeIdleTreeTarget prefers grounded tree trunks over closer floating canopy logs', () => {
+  const { bot } = makeWorldBot({
+    startPos: new Vec3(10, 64, 0),
+    blocks: [
+      ['0,63,0', 'grass_block'],
+      // Closer floating birch log at (11, 69, 0) with leaves around it and air below
+      ['11,69,0', 'birch_log'],
+      ['11,70,0', 'birch_leaves'],
+      ['12,70,0', 'birch_leaves'],
+      // Grounded birch tree slightly further at (14, 64, 0)
+      ['14,63,0', 'grass_block'],
+      ['14,64,0', 'birch_log'],
+      ['14,65,0', 'birch_log'],
+      ['14,66,0', 'birch_leaves'],
+      ['15,66,0', 'birch_leaves'],
+    ],
+  });
+
+  const target = findSafeIdleTreeTarget(bot, { maxDistance: 28 });
+  assert.equal(keyOf(target.position), '14,64,0');
+});

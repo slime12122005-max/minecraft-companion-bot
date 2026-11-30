@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { getDurabilityRatio } from '../equipment.js';
 import { summarizeReadiness } from '../readiness.js';
 import { BUILTIN_MACROS } from '../skills/macro_runner.js';
+import { buildExecutableOptions } from '../executable_options.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -200,7 +201,24 @@ export function createDashboardBridge(ctx) {
       aiStats: typeof llm?.stats === 'function' ? llm.stats() : null,
       jev: combat.lastJevTelemetry,
       threat: combat.lastThreatAssessment ?? null,
+      availableOptions: buildExecutableOptions(ctx, { maxOptions: 6 }),
+      actionLedger: ctx.actionLedger?.summarizeRegion?.(bot.entity?.position, bot.game?.dimension) ?? null,
       logs: logger ? logger.recent(40) : [],
+    };
+  }
+
+  function getOptions() {
+    const posRaw = bot?.entity?.position;
+    const pos = (posRaw && Number.isFinite(posRaw.x) && Number.isFinite(posRaw.y) && Number.isFinite(posRaw.z))
+      ? { x: Math.round(posRaw.x), y: Math.round(posRaw.y), z: Math.round(posRaw.z) }
+      : null;
+    return {
+      ok: true,
+      connected: Boolean(state.connected || bot?.entity),
+      position: pos,
+      dimension: bot?.game?.dimension ?? null,
+      options: buildExecutableOptions(ctx),
+      actionLedger: ctx.actionLedger?.summarizeRegion?.(posRaw, bot?.game?.dimension) ?? null,
     };
   }
 
@@ -567,22 +585,50 @@ export function createDashboardBridge(ctx) {
                 return badRes;
               }
               const notes = [];
-              await ctx.dispatchParsedCommand(parsed, config.owner, (t) => notes.push(t), signal, {
-                userMessage: cmdText,
-                fromApi: true,
-                suppressStart: true,
-                onOutcome: (t) => notes.push(t),
-              });
+              let outcomeError = null;
+              try {
+                await ctx.dispatchParsedCommand(parsed, config.owner, (t) => notes.push(t), signal, {
+                  userMessage: cmdText,
+                  fromApi: true,
+                  ignoreFood: true,
+                  suppressStart: true,
+                  onOutcome: (t, meta) => {
+                    notes.push(t);
+                    if (meta?.kind === 'error' && !outcomeError) {
+                      outcomeError = t;
+                    }
+                  },
+                });
+              } catch (err) {
+                if (signal.aborted) {
+                  const abortedRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: 'ABORTED', completedSteps };
+                  ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} bị hủy`, ...abortedRes });
+                  return abortedRes;
+                }
+                const errReason = err?.message || String(err);
+                const failRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: errReason, completedSteps };
+                ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} lỗi ở "${cmdText}": ${errReason}`, ...failRes });
+                return failRes;
+              }
+              if (outcomeError) {
+                const failRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: outcomeError, notes, completedSteps };
+                ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} lỗi ở "${cmdText}": ${outcomeError}`, ...failRes });
+                return failRes;
+              }
               completedSteps.push({ step: i, type: 'command', command: cmdText, notes });
+              ctx.actionLedger?.record?.({ domain: 'plan', key: `cmd:${parsed.type}`, pos: bot.entity?.position, dimension: bot.game?.dimension, outcome: 'progress' });
               if (!signal.aborted) ctx.scratchpad?.markPlanStepDone?.(i);
             } else if (step.type === 'macro') {
               const macroRes = await ctx.macros?.run?.(step.macro, signal);
               if (!macroRes?.ok) {
-                const failRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason: macroRes?.reason || macroRes?.error || 'MACRO_FAILED', completedSteps };
-                ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} dừng ở macro ${step.macro}: ${failRes.reason}`, ...failRes });
+                const reason = macroRes?.reason || macroRes?.error || 'MACRO_FAILED';
+                ctx.actionLedger?.record?.({ domain: 'plan', key: `macro:${step.macro}`, pos: bot.entity?.position, dimension: bot.game?.dimension, outcome: 'failed', reason });
+                const failRes = { ok: false, planId, goal: cleanGoal, failedStep: i, reason, completedSteps };
+                ctx.pushInbox?.({ kind: 'plan_failed', role: 'SYSTEM', username: bot.username, message: `Kế hoạch ${planId} dừng ở macro ${step.macro}: ${failRes.reason}`, triedHere: ctx.actionLedger?.summarizeRegion?.(bot.entity?.position, bot.game?.dimension) ?? null, recoveryOptions: buildExecutableOptions(ctx, { maxOptions: 5 }), ...failRes });
                 return failRes;
               }
               completedSteps.push({ step: i, type: 'macro', macro: step.macro, detail: macroRes });
+              ctx.actionLedger?.record?.({ domain: 'plan', key: `macro:${step.macro}`, pos: bot.entity?.position, dimension: bot.game?.dimension, outcome: 'progress' });
               if (!signal.aborted) ctx.scratchpad?.markPlanStepDone?.(i);
             } else if (step.type === 'smelt') {
               if (!ctx.smelting) {
@@ -708,16 +754,19 @@ export function createDashboardBridge(ctx) {
       const cmdUrl = new URL('../commands.js', import.meta.url);
       const basicUrl = new URL('./command_handlers_basic.js', import.meta.url);
       const complexUrl = new URL('./command_handlers_complex.js', import.meta.url);
+      const craftUrl = new URL('../crafting.js', import.meta.url);
       await Promise.all([
         execFileAsync(process.execPath, ['--check', cmdUrl.pathname.replace(/^\/([A-Za-z]:)/, '$1')], { timeout: 5000, windowsHide: true }),
         execFileAsync(process.execPath, ['--check', basicUrl.pathname.replace(/^\/([A-Za-z]:)/, '$1')], { timeout: 5000, windowsHide: true }),
         execFileAsync(process.execPath, ['--check', complexUrl.pathname.replace(/^\/([A-Za-z]:)/, '$1')], { timeout: 5000, windowsHide: true }),
+        execFileAsync(process.execPath, ['--check', craftUrl.pathname.replace(/^\/([A-Za-z]:)/, '$1')], { timeout: 5000, windowsHide: true }),
       ]);
       const ts = Date.now();
-      const [modCmd, modBasic, modComplex] = await Promise.all([
+      const [modCmd, modBasic, modComplex, modCraft] = await Promise.all([
         import(`${cmdUrl.href}?reload=${ts}`),
         import(`${basicUrl.href}?reload=${ts}`),
         import(`${complexUrl.href}?reload=${ts}`),
+        import(`${craftUrl.href}?reload=${ts}`),
       ]);
       if (typeof modCmd?.CommandRouter === 'function') {
         ctx.router = new modCmd.CommandRouter();
@@ -728,8 +777,18 @@ export function createDashboardBridge(ctx) {
       if (typeof modComplex?.handleComplexCommand === 'function') {
         ctx.handleComplexCommandFn = modComplex.handleComplexCommand;
       }
+      if (ctx.crafting && typeof modCraft?.CraftManager === 'function') {
+        ctx.crafting = new modCraft.CraftManager(bot, config, {
+          log: logFor?.('craft') ?? (() => {}),
+          isPaused: ctx.isWorkPaused ?? null,
+          isInterrupted: ctx.crafting.isInterrupted ?? null,
+          home,
+        });
+        if (ctx.survival) ctx.survival.crafting = ctx.crafting;
+        if (ctx.smelting) ctx.smelting.crafting = ctx.crafting;
+      }
       logFor?.('antigravity')?.('♻️ Đã nạp nóng lệnh/handler JS mới vào bot đang chạy (0 downtime).');
-      return { reloaded: true, modules: ['commands.js', 'command_handlers_basic.js', 'command_handlers_complex.js'] };
+      return { reloaded: true, modules: ['commands.js', 'command_handlers_basic.js', 'command_handlers_complex.js', 'crafting.js'] };
     } catch (err) {
       logFor?.('antigravity')?.(`⚠️ Không nạp nóng được module mới (giữ nguyên bản đang chạy): ${err.message}`);
       return { reloaded: false, error: err.message };
@@ -737,6 +796,7 @@ export function createDashboardBridge(ctx) {
   }
 
   async function appendAutoDevAuditLog({ devStatus, summary, meta, hotReloadResult } = {}) {
+    if (!ctx.autoDevLogPath && ctx.loadPlugins === false) return;
     try {
       const logPath = ctx.autoDevLogPath || 'data/auto_dev.log';
       let changedFiles = [];
@@ -912,6 +972,7 @@ export function createDashboardBridge(ctx) {
 
   return {
     getDashboardState,
+    getOptions,
     onCommand,
     onControl,
     onInventoryAction,

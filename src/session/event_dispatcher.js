@@ -28,6 +28,7 @@ export function bindSessionEvents(ctx) {
 
   let disposed = false;
   let recoveryTimer = null;
+  let lastSpawnDimension = null;
 
   const onFirstSpawn = () => {
     if (disposed) return;
@@ -60,10 +61,20 @@ export function bindSessionEvents(ctx) {
 
   const onSpawn = () => {
     if (disposed) return;
+    const curDim = String(bot.game?.dimension ?? 'overworld');
+    const dimChanged = lastSpawnDimension !== null && lastSpawnDimension !== curDim;
+    lastSpawnDimension = curDim;
     state.connected = true;
     state.disconnected = false;
     state.stayPut = false;
     state.idleGoalActive = false;
+    watchdog?.resetStuck?.();
+    if (dimChanged) {
+      watchdog?.resetLoop?.();
+      combat.shelterHoldPos = null;
+      bot.pathfinder?.setGoal?.(null);
+      logFor('bot')(`🌌 Đã chuyển chiều không gian sang ${curDim}`);
+    }
     ctx.pushInbox?.({
       kind: 'spawn',
       role: 'SYSTEM',
@@ -137,6 +148,20 @@ export function bindSessionEvents(ctx) {
       await bot.sleep(bed);
     }, { onAbort: () => bot.pathfinder?.setGoal(null) });
     run?.promise?.catch(() => {});
+  };
+
+  const onEntityWake = (entity) => {
+    if (disposed) return;
+    if (!entity || entity.username !== config.owner) return;
+    const tod = bot.time?.timeOfDay;
+    const stillNight = typeof tod !== 'number' || (tod >= 12540 && tod <= 23450);
+    if (!stillNight) return;
+    if (tasks.active?.task?.name === 'ngu_cung_chu') {
+      ctx.stopCurrentTask('Chủ đã rời giường');
+    }
+    if (bot.isSleeping && typeof bot.wake === 'function') {
+      Promise.resolve(bot.wake()).catch(() => {});
+    }
   };
 
   const onChat = (username, message) => {
@@ -238,6 +263,7 @@ export function bindSessionEvents(ctx) {
   bot.on('end', onEnd);
   bot.on('death', onDeath);
   bot.on('entitySleep', onEntitySleep);
+  bot.on('entityWake', onEntityWake);
   bot.on('entityDead', onEntityDead);
   bot.on('entitySpawn', onEntitySpawn);
   bot.on('chat', onChat);
@@ -286,6 +312,9 @@ export function bindSessionEvents(ctx) {
       } else {
         stationaryFollowSince = 0;
       }
+      const activeTaskName = tasks.active?.task?.name ?? null;
+      const STATIONARY_WORK_TASKS = new Set(['theo_chu', 'che_tao', 'nung_do', 'xay_dung', 'don_mat_bang', 'farm_enderman', 'lam_ruong']);
+      const invCountSum = (bot.inventory?.items?.() ?? []).reduce((s, i) => s + (i.count ?? 1), 0);
       const wdStatus = watchdog.recordTick(now, {
         pos: bot.entity.position,
         moving: Boolean(bot.pathfinder?.isMoving?.()),
@@ -293,6 +322,8 @@ export function bindSessionEvents(ctx) {
         sleeping: Boolean(bot.isSleeping),
         activeTask: Boolean(tasks.active && !tasks.paused && !isStationaryFollow),
         exempt: Boolean(state.aiPaused || combat.busy || survival.busy || bot.currentWindow || combat.shelterHoldPos),
+        loopExempt: Boolean(activeTaskName && STATIONARY_WORK_TASKS.has(activeTaskName)),
+        progressToken: activeTaskName ? `${activeTaskName}:${invCountSum}:${state.lastIntentionalItemGainAt ?? 0}` : null,
       });
 
       if ((tasks.active || combat.busy || survival.busy) && state.idleGoalActive) {
@@ -314,6 +345,9 @@ export function bindSessionEvents(ctx) {
           target: combat.targetId ? bot.entities?.[combat.targetId] : null,
         };
         await combat.tick(tickState);
+        if (combat.busy && bot.isSleeping && typeof bot.wake === 'function') {
+          Promise.resolve(bot.wake()).catch(() => {});
+        }
 
         const jevTele = combat.lastJevTelemetry;
         const jevUrgent = (jevTele?.urgentRetreat ?? 0) >= 0.7 ||
@@ -342,15 +376,27 @@ export function bindSessionEvents(ctx) {
             !jevSurvivalPending
           ) {
             jevSurvivalPending = true;
+            const homePos = ctx.home?.get?.() ?? null;
+            const homeDistance = (homePos && bot.entity?.position?.distanceTo)
+              ? Math.round(bot.entity.position.distanceTo(homePos))
+              : null;
+            const lastPollAt = Math.max(state.lastSidecarPollAt ?? 0, state.lastMcpPollAt ?? 0);
+            const antigravityOnline = lastPollAt > 0 && (now - lastPollAt) < 15000;
             ctx.llm.chooseSurvivalAction({
               health: bot.health ?? 20,
               food: bot.food ?? 20,
               task: curTaskName,
               combatAction: combat.lastDecision?.action ?? 'retreat',
               danger: jevTele?.danger ?? null,
+              hasHome: Boolean(homePos),
+              homeDistance,
+              antigravityOnline,
             }).then((decision) => {
               if (!disposed && decision && ((decision.abortTask ?? 0) >= 0.75 || decision.action === 'escalate_antigravity' || decision.action === 'return_home')) {
                 ctx.stopCurrentTask('Jev phát hiện nguy hiểm cao');
+                if (decision.action === 'return_home' && homePos) {
+                  ctx.startGoHomeTask?.((m) => logFor?.('survival')?.(m));
+                }
                 ctx.pushInbox?.({
                   kind: 'alert',
                   alertType: 'jev_abort',
@@ -368,7 +414,55 @@ export function bindSessionEvents(ctx) {
         }
 
         if (!combat.busy && !survival.busy && !bot.isSleeping && !bot.currentWindow) {
-          if (!wdStatus.stuck) {
+          if (wdStatus.loopDetected) {
+            const curTaskName = tasks.status().active?.name ?? 'di_chuyen';
+            const pos = bot.entity?.position;
+            const position = pos ? {
+              x: Math.round(pos.x),
+              y: Math.round(pos.y),
+              z: Math.round(pos.z),
+            } : null;
+            warnFor('watchdog', `Phát hiện lặp vòng tại chỗ (${Math.round(wdStatus.loopMs / 1000)}s) khi đang làm "${curTaskName}" mà không có tiến triển.`);
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: curTaskName,
+              pos,
+              dimension: bot.game?.dimension,
+              outcome: 'zero_delta',
+              reason: 'oscillation_loop',
+            });
+            if (tasks.active) {
+              ctx.stopCurrentTask('Di chuyển lặp vòng tại chỗ không có tiến triển');
+            } else {
+              bot.pathfinder?.setGoal?.(null);
+            }
+            watchdog.resetLoop(now);
+            watchdog.resetStuck(now);
+            lastStuckStageHandled = 0;
+            if (now - lastStuckAlertAt >= 30000) {
+              lastStuckAlertAt = now;
+              memory?.recordEvent?.({
+                eventType: 'stuck',
+                summary: `Lặp vòng không tiến triển (${Math.round(wdStatus.loopMs / 1000)}s) khi làm ${curTaskName}`,
+                x: position?.x ?? null,
+                y: position?.y ?? null,
+                z: position?.z ?? null,
+              });
+              ctx.pushInbox?.({
+                kind: 'alert',
+                alertType: 'stuck',
+                role: 'SYSTEM',
+                severity: 'high',
+                username: bot.username,
+                message: `Bot di chuyển lặp vòng không tiến triển (${Math.round(wdStatus.loopMs / 1000)}s) khi đang làm "${curTaskName}" nên đã tự dừng để chờ chỉ đạo`,
+                task: curTaskName,
+                loopDetected: true,
+                loopMs: wdStatus.loopMs,
+                position,
+                triedHere: ctx.actionLedger?.summarizeRegion?.(pos, bot.game?.dimension) ?? null,
+              });
+            }
+          } else if (!wdStatus.stuck) {
             lastStuckStageHandled = 0;
           } else if (wdStatus.recoveryStage > lastStuckStageHandled) {
             if (wdStatus.recoveryStage === 1) {
@@ -646,6 +740,7 @@ export function bindSessionEvents(ctx) {
     detach('end', onEnd);
     detach('death', onDeath);
     detach('entitySleep', onEntitySleep);
+    detach('entityWake', onEntityWake);
     detach('entityDead', onEntityDead);
     detach('entitySpawn', onEntitySpawn);
     detach('chat', onChat);

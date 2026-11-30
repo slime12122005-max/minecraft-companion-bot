@@ -217,3 +217,23 @@ test('armorMitigation, getLowDurabilityItems, and equipWeaponForSituation select
   assert.equal(r3.weapon, 'bow');
   assert.equal(r3.reason, 'ranged');
 });
+
+test('_tossItemAwayFromOwner passes a Vec3 instance to bot.blockAt', async () => {
+  const calls = [];
+  const bot = {
+    heldItem: null,
+    entity: { position: { x: 10.5, y: 68, z: 10.5 }, yaw: 0 },
+    inventory: { items: () => [], slots: [] },
+    blockAt: (p) => {
+      calls.push(p);
+      assert.equal(typeof p?.floored, 'function', 'blockAt must receive a Vec3 instance with .floored()');
+      return { name: 'air' };
+    },
+    look: async () => {},
+    tossStack: async () => {},
+  };
+  const equip = new EquipmentManager(bot);
+  const ok = await equip._tossItemAwayFromOwner(makeItem('birch_sapling', 2, 38));
+  assert.equal(ok, true);
+  assert.ok(calls.length > 0);
+});

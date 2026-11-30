@@ -5,12 +5,16 @@ export class HealthWatchdog {
     abortThresholdMs = 24000,
     lagThresholdMs = 1500,
     minMoveDistance = 0.25,
+    loopThresholdMs = 36000,
+    loopRadius = 3.5,
   } = {}) {
     this.stuckThresholdMs = stuckThresholdMs;
     this.repathThresholdMs = repathThresholdMs;
     this.abortThresholdMs = abortThresholdMs;
     this.lagThresholdMs = lagThresholdMs;
     this.minMoveDistance = minMoveDistance;
+    this.loopThresholdMs = loopThresholdMs;
+    this.loopRadius = loopRadius;
 
     this.lastTickAt = null;
     this.lastTickGapMs = 0;
@@ -22,6 +26,12 @@ export class HealthWatchdog {
     this.stuckMs = 0;
     this.stuck = false;
     this.recoveryStage = 0;
+
+    this._loopAnchorPos = null;
+    this._loopAnchorAt = null;
+    this._lastProgressToken = null;
+    this.loopMs = 0;
+    this.loopDetected = false;
   }
 
   resetStuck(now = Date.now()) {
@@ -32,6 +42,14 @@ export class HealthWatchdog {
     this.recoveryStage = 0;
   }
 
+  resetLoop(now = Date.now()) {
+    this._loopAnchorPos = null;
+    this._loopAnchorAt = now;
+    this._lastProgressToken = null;
+    this.loopMs = 0;
+    this.loopDetected = false;
+  }
+
   recordTick(now = Date.now(), {
     pos = null,
     moving = false,
@@ -39,6 +57,8 @@ export class HealthWatchdog {
     sleeping = false,
     activeTask = false,
     exempt = false,
+    loopExempt = false,
+    progressToken = null,
   } = {}) {
     if (this.lastTickAt != null) {
       const gap = Math.max(0, now - this.lastTickAt);
@@ -87,15 +107,44 @@ export class HealthWatchdog {
       this.resetStuck(now);
     }
 
+    if (pos && activeTask && !digging && !sleeping && !exempt && !loopExempt) {
+      if (!this._loopAnchorPos || (progressToken !== null && progressToken !== this._lastProgressToken)) {
+        this._loopAnchorPos = { x: pos.x, y: pos.y, z: pos.z };
+        this._loopAnchorAt = now;
+        this._lastProgressToken = progressToken;
+        this.loopMs = 0;
+        this.loopDetected = false;
+      } else {
+        const netDist = Math.hypot(
+          pos.x - this._loopAnchorPos.x,
+          pos.y - this._loopAnchorPos.y,
+          pos.z - this._loopAnchorPos.z
+        );
+        if (netDist > this.loopRadius) {
+          this._loopAnchorPos = { x: pos.x, y: pos.y, z: pos.z };
+          this._loopAnchorAt = now;
+          this.loopMs = 0;
+          this.loopDetected = false;
+        } else {
+          this.loopMs = Math.max(0, now - (this._loopAnchorAt ?? now));
+          this.loopDetected = !this.stuck && this.loopMs >= this.loopThresholdMs;
+        }
+      }
+    } else {
+      this.resetLoop(now);
+    }
+
     return this.status();
   }
 
   status() {
     return {
-      healthy: !this.stuck && !this.lagDetected,
+      healthy: !this.stuck && !this.lagDetected && !this.loopDetected,
       stuck: this.stuck,
       stuckMs: this.stuckMs,
       recoveryStage: this.recoveryStage,
+      loopDetected: this.loopDetected,
+      loopMs: this.loopMs,
       lagDetected: this.lagDetected,
       lastTickGapMs: this.lastTickGapMs,
       maxTickLagMs: this.maxTickLagMs,

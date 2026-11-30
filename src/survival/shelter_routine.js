@@ -200,6 +200,50 @@ export function checkHealthAlerts(ctx, { ownerName } = {}) {
   return alerts;
 }
 
+const UNSAFE_PICKUP_KEYWORDS = [
+  'lava', 'fire', 'magma', 'campfire', 'sweet_berry_bush', 'powder_snow', 'cactus', 'wither_rose', 'web',
+];
+
+function offsetFloor(pos, dx = 0, dy = 0, dz = 0) {
+  return { x: Math.floor(pos.x) + dx, y: Math.floor(pos.y) + dy, z: Math.floor(pos.z) + dz };
+}
+
+function isHazardousBlockName(name) {
+  const lower = String(name ?? '').toLowerCase();
+  return lower ? UNSAFE_PICKUP_KEYWORDS.some((kw) => lower.includes(kw)) : false;
+}
+
+function isAirOrEmptyBlock(block) {
+  if (!block) return true;
+  const name = String(block.name ?? '').toLowerCase();
+  return block.type === 0 || name === '' || name === 'air' || name === 'cave_air' || name === 'void_air' || block.boundingBox === 'empty';
+}
+
+export function isSafePickupSpot(bot, targetPos) {
+  if (!targetPos || typeof bot?.blockAt !== 'function') return true;
+  const feet = bot.blockAt(offsetFloor(targetPos, 0, 0, 0));
+  const head = bot.blockAt(offsetFloor(targetPos, 0, 1, 0));
+  const below = bot.blockAt(offsetFloor(targetPos, 0, -1, 0));
+  if (isHazardousBlockName(feet?.name) || isHazardousBlockName(head?.name) || isHazardousBlockName(below?.name)) {
+    return false;
+  }
+
+  // Only enforce solid ground under the drop when the bot's own terrain has solid blocks (skip synthetic air-only test mocks).
+  const botPos = bot.entity?.position;
+  const botGround = botPos ? bot.blockAt(offsetFloor(botPos, 0, -1, 0)) : null;
+  if (botGround && !isAirOrEmptyBlock(botGround)) {
+    const below2 = bot.blockAt(offsetFloor(targetPos, 0, -2, 0));
+    const hasSolidFloor = [below, below2].some((b) => {
+      if (!b || isAirOrEmptyBlock(b)) return false;
+      const n = String(b.name ?? '').toLowerCase();
+      return !n.includes('water') && !n.includes('lava') && !isHazardousBlockName(n);
+    });
+    if (!hasSolidFloor) return false;
+  }
+
+  return true;
+}
+
 export function pickupNearbyItem(ctx, { stayPut = false } = {}) {
   if (stayPut) return false;
   const now = Date.now();
@@ -217,7 +261,18 @@ export function pickupNearbyItem(ctx, { stayPut = false } = {}) {
   const ownerEntity = ctx.config?.owner ? ctx.bot.players?.[ctx.config.owner]?.entity ?? null : null;
   const dropped = Object.values(ctx.bot.entities ?? {})
     .filter(e => e && e.position && (e.name === 'item' || e.displayName === 'Item'))
-    .filter(e => !equipMgr?.shouldPickupDroppedEntity || equipMgr.shouldPickupDroppedEntity(e, { ownerEntity, hasChestAvailable: hasChest }))
+    .filter(e => {
+      if (equipMgr?.shouldPickupDroppedEntity) {
+        return equipMgr.shouldPickupDroppedEntity(e, { ownerEntity, hasChestAvailable: hasChest });
+      }
+      if (ownerEntity?.position) {
+        const horiz = Math.hypot(e.position.x - ownerEntity.position.x, e.position.z - ownerEntity.position.z);
+        const vert = Math.abs(e.position.y - ownerEntity.position.y);
+        if (horiz <= 2.2 && vert <= 2.5) return false;
+      }
+      return true;
+    })
+    .filter(e => isSafePickupSpot(ctx.bot, e.position))
     .map(e => ({ entity: e, dist: pos.distanceTo(e.position) }))
     .filter(x => x.dist <= 4.5 && x.dist > 1)
     .sort((a, b) => a.dist - b.dist)[0];

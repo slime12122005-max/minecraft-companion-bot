@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { formatExecutableOptionsBrief } from '../executable_options.js';
 
 const execFileAsync = promisify(execFile);
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -269,6 +270,16 @@ export function formatCompactStateSnapshot(stateSnapshot) {
     parts.push(`xưng hô đã quen: ${ownerStyle.self}/${ownerStyle.you}`);
   }
 
+  const restingHere = stateSnapshot?.actionLedger?.resting;
+  if (Array.isArray(restingHere) && restingHere.length > 0) {
+    parts.push(`tạm khóa quanh đây: ${restingHere.slice(0, 3).map((r) => r.key).join(', ')}`);
+  }
+
+  const optionsBrief = formatExecutableOptionsBrief(stateSnapshot?.availableOptions, 4);
+  if (optionsBrief) {
+    parts.push(`khả thi ngay: ${optionsBrief}`);
+  }
+
   return parts.join(', ');
 }
 
@@ -333,7 +344,7 @@ export function buildWakePrompt(messages, stateSnapshot = null, { isNewConversat
     : `[Minecraft Bot Bridge] Tin nhắn/cảnh báo mới từ game${worldInfo}:`;
 
   const toolHints = isNewConversation
-    ? ' Tham số call_mcp_tool(ServerName="minecraft-bot"): mc_say({message, instant?, whisperTo?}), mc_command({command}), mc_get_nearby({radius?}), mc_run_macro({macro:"prepare_caving_kit"|"deposit_mining_loot", wait?}), mc_plan_execute({goal?, onDanger?, steps:[{type:"command"|"macro"|"smelt"|"say", ...}], wait?}), mc_smelt({action:"start"|"collect"|"status", target?, count?, force?}), mc_open_dev_tab({action?:"open"|"complete", kind?:"add_local_js"|"fix_bug", title?, summary?, userPhrase?, errorDetail?, targetFiles?}).'
+    ? ' Tham số call_mcp_tool(ServerName="minecraft-bot"): mc_say({message, instant?, whisperTo?}), mc_command({command}), mc_get_nearby({radius?}), mc_run_macro({macro:"prepare_caving_kit"|"deposit_mining_loot"|"bootstrap_stone_tools"|"secure_food_supply", wait?}), mc_plan_execute({goal?, onDanger?, steps:[{type:"command"|"macro"|"smelt"|"say", ...}], wait?}), mc_smelt({action:"start"|"collect"|"status", target?, count?, force?}), mc_open_dev_tab({action?:"open"|"complete", kind?:"add_local_js"|"fix_bug", title?, summary?, userPhrase?, errorDetail?, targetFiles?}).'
     : '';
 
   const instructions = [

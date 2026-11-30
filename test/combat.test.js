@@ -782,3 +782,28 @@ test('weapon attack cooldown scales by weapon speed, creeper strafes around owne
   c3.stop();
   c2.stop();
 });
+
+test('falling velocity without water_bucket does not set combat.busy, while falling with water_bucket does', async () => {
+  const botNoBucket = makeBot();
+  botNoBucket.entity.onGround = false;
+  botNoBucket.entity.velocity = { y: -0.6 };
+  let busyEvents = 0;
+  const cNo = new CombatController(botNoBucket, { combat: { enabled: true } }, {
+    onBusyChange: ({ busy }) => { if (busy) busyEvents += 1; },
+  });
+  cNo.start();
+  await cNo.tick({});
+  assert.equal(cNo.busy, false);
+  assert.equal(busyEvents, 0);
+  cNo.stop();
+
+  const botWithBucket = makeBot();
+  botWithBucket.entity.onGround = false;
+  botWithBucket.entity.velocity = { y: -0.6 };
+  botWithBucket.inventory.items = () => [{ name: 'water_bucket', count: 1, slot: 36 }];
+  const cYes = new CombatController(botWithBucket, { combat: { enabled: true } }, { log: () => {} });
+  cYes.start();
+  await cYes.tick({});
+  assert.equal(cYes.busy, true);
+  cYes.stop();
+});

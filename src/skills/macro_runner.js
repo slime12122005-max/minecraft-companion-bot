@@ -5,6 +5,13 @@ import { foodSupply } from '../readiness.js';
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
 
+export const MACRO_NAMES = Object.freeze([
+  'prepare_caving_kit',
+  'deposit_mining_loot',
+  'bootstrap_stone_tools',
+  'secure_food_supply',
+]);
+
 export const BUILTIN_MACROS = Object.freeze({
   prepare_caving_kit: {
     description: 'Chuẩn bị bộ đồ đi hang: đảm bảo que, đuốc, cúp đủ cấp, thức ăn và mặc trang bị tốt nhất',
@@ -24,23 +31,39 @@ export const BUILTIN_MACROS = Object.freeze({
       { action: 'deposit_excess_items', keepCategories: ['TOOLS', 'WEAPONS', 'ARMOR', 'FOOD', 'TORCH'] },
     ],
   },
+  bootstrap_stone_tools: {
+    description: 'Tự kiếm gỗ/đá còn thiếu để lên bộ công cụ đá cơ bản và mặc trang bị tốt nhất',
+    steps: [
+      { action: 'ensure_tool_tier', minTier: 'wood', allowGatherWood: true },
+      { action: 'ensure_item', item: 'cobblestone', aliases: ['cobbled_deepslate'], minCount: 6, fallbackGather: 'đá' },
+      { action: 'ensure_tool_tier', minTier: 'stone' },
+      { action: 'equip_best_all' },
+    ],
+  },
+  secure_food_supply: {
+    description: 'Đảm bảo nguồn thức ăn an toàn: lấy từ rương gần, đổi lúa mì/rơm ra bánh mì hoặc kiếm thức ăn quanh đây',
+    steps: [
+      { action: 'acquire_food_supply', minFoodPoints: 24 },
+    ],
+  },
 });
 
-function countItemByName(items = [], itemName) {
-  const target = String(itemName ?? '').toLowerCase();
+function countItemByName(items = [], itemName, aliases = []) {
+  const targets = new Set([String(itemName ?? '').toLowerCase(), ...(aliases ?? []).map(a => String(a ?? '').toLowerCase())].filter(Boolean));
   return (items ?? [])
-    .filter(i => String(i?.name ?? '').toLowerCase() === target)
+    .filter(i => targets.has(String(i?.name ?? '').toLowerCase()))
     .reduce((sum, i) => sum + (i.count ?? 1), 0);
 }
 
 export function createSessionMacroHandlers(ctx) {
-  const { bot, crafting, survival, equipment, home, smelting } = ctx;
+  const { bot, crafting, survival, equipment, home, smelting, mining } = ctx;
 
   return {
     async ensure_item(step, signal) {
       const target = String(step.item ?? '').trim();
+      const aliases = Array.isArray(step.aliases) ? step.aliases : [];
       const minCount = Math.max(1, Number(step.minCount ?? 1));
-      let have = countItemByName(bot.inventory?.items?.() ?? [], target);
+      let have = countItemByName(bot.inventory?.items?.() ?? [], target, aliases);
       if (have >= minCount) {
         return { ok: true, detail: { item: target, count: have } };
       }
@@ -55,12 +78,21 @@ export function createSessionMacroHandlers(ctx) {
             const block = bot.blockAt?.(new Vec3(hit.x, hit.y, hit.z));
             if (block && CHEST_BLOCK_NAMES.has(block.name)) {
               await home.takeFromChest(block, target, minCount - have);
-              have = countItemByName(bot.inventory?.items?.() ?? [], target);
+              have = countItemByName(bot.inventory?.items?.() ?? [], target, aliases);
             }
           } catch (err) {
             if (signal?.aborted) throw err;
           }
         }
+      }
+
+      if (have < minCount && step.fallbackGather && survival?.gather) {
+        try {
+          await survival.gather(step.fallbackGather, minCount - have, signal);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+        have = countItemByName(bot.inventory?.items?.() ?? [], target, aliases);
       }
 
       if (have < minCount && step.fallbackCraft && crafting?.craftItem) {
@@ -69,7 +101,7 @@ export function createSessionMacroHandlers(ctx) {
         } catch (err) {
           if (signal?.aborted) throw err;
         }
-        have = countItemByName(bot.inventory?.items?.() ?? [], target);
+        have = countItemByName(bot.inventory?.items?.() ?? [], target, aliases);
       }
 
       if (have < minCount) {
@@ -80,11 +112,61 @@ export function createSessionMacroHandlers(ctx) {
 
     async ensure_tool_tier(step, signal) {
       const tier = String(step.minTier ?? 'stone');
-      const ok = await survival?.ensurePickaxe?.(tier, signal);
+      let ok = await survival?.ensurePickaxe?.(tier, signal);
+      if (!ok && step.allowGatherWood && survival?.gather && !signal?.aborted) {
+        try {
+          await survival.gather('gỗ', 3, signal);
+          ok = await survival?.ensurePickaxe?.(tier, signal);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+      }
       if (!ok) {
         return { ok: false, reason: `MISSING_PICKAXE_${tier.toUpperCase()}` };
       }
       return { ok: true, detail: { tier } };
+    },
+
+    async acquire_food_supply(step, signal) {
+      const minPts = Math.max(1, Number(step.minFoodPoints ?? 24));
+      let pts = foodSupply(bot.inventory?.items?.() ?? []);
+      if (pts < minPts && home?.findInChests && typeof bot.openChest === 'function') {
+        for (const candidate of ['bread', 'cooked_beef', 'cooked_porkchop', 'baked_potato', 'apple']) {
+          if (pts >= minPts || signal?.aborted) break;
+          const hits = home.findInChests(candidate);
+          if (hits.length === 0) continue;
+          const hit = hits[0];
+          try {
+            await ctx.gotoSafe?.(new goals.GoalGetToBlock(hit.x, hit.y, hit.z), signal);
+            const block = bot.blockAt?.(new Vec3(hit.x, hit.y, hit.z));
+            if (block && CHEST_BLOCK_NAMES.has(block.name)) {
+              await home.takeFromChest(block, candidate, 8);
+              pts = foodSupply(bot.inventory?.items?.() ?? []);
+            }
+          } catch (err) {
+            if (signal?.aborted) throw err;
+          }
+        }
+      }
+      if (pts < minPts && crafting?.craftItem && !signal?.aborted) {
+        const hayCount = countItemByName(bot.inventory?.items?.() ?? [], 'hay_block');
+        if (hayCount >= 1) {
+          await crafting.craftItem('wheat', Math.min(hayCount, 3) * 9, signal).catch(() => {});
+        }
+        const wheatCount = countItemByName(bot.inventory?.items?.() ?? [], 'wheat');
+        if (wheatCount >= 3) {
+          await crafting.craftItem('bread', Math.floor(wheatCount / 3), signal).catch(() => {});
+        }
+        pts = foodSupply(bot.inventory?.items?.() ?? []);
+      }
+      if (pts < minPts && mining?.forageFood && !signal?.aborted) {
+        await mining.forageFood(signal, { includeLeaves: false }).catch(() => {});
+        pts = foodSupply(bot.inventory?.items?.() ?? []);
+      }
+      if (pts < minPts) {
+        return { ok: false, reason: 'INSUFFICIENT_FOOD', detail: { foodPoints: pts, minFoodPoints: minPts } };
+      }
+      return { ok: true, detail: { foodPoints: pts } };
     },
 
     async restock_food(step, signal) {

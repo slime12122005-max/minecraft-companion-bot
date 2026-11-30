@@ -242,13 +242,13 @@ export const TOOLS = [
   },
   {
     name: 'mc_run_macro',
-    description: 'Chạy quy trình kỹ năng gộp (macro) sinh tồn nhiều bước trong 1 lần gọi: chuẩn bị đồ đi hang hoặc về nhà cất quặng/thu lò.',
+    description: 'Chạy quy trình kỹ năng gộp (macro) sinh tồn nhiều bước trong 1 lần gọi: chuẩn bị đồ đi hang, về nhà cất quặng/thu lò, lên nhanh công cụ đá, hoặc đảm bảo nguồn thức ăn.',
     inputSchema: {
       type: 'object',
       properties: {
         macro: {
           type: 'string',
-          enum: ['prepare_caving_kit', 'deposit_mining_loot'],
+          enum: ['prepare_caving_kit', 'deposit_mining_loot', 'bootstrap_stone_tools', 'secure_food_supply'],
           description: 'Tên macro cần thực thi.',
         },
         wait: {
@@ -280,7 +280,7 @@ export const TOOLS = [
             properties: {
               type: { type: 'string', enum: ['command', 'macro', 'smelt', 'say'] },
               command: { type: 'string' },
-              macro: { type: 'string', enum: ['prepare_caving_kit', 'deposit_mining_loot'] },
+              macro: { type: 'string', enum: ['prepare_caving_kit', 'deposit_mining_loot', 'bootstrap_stone_tools', 'secure_food_supply'] },
               action: { type: 'string', enum: ['start', 'collect'] },
               target: { type: 'string' },
               count: { type: 'integer', minimum: 1 },

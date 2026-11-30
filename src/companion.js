@@ -5,6 +5,7 @@ import { normalizeText } from './commands.js';
 import { summarizeReadiness, foodSupply, bestPickTier } from './readiness.js';
 import { HAZARD_BLOCKS } from './combat/threat_assessment.js';
 import { TASK_TIERS } from './tasks.js';
+import { pickByDistribution } from './llm.js';
 
 const PASSIVE_ANIMALS = new Set([
   'pig', 'cow', 'sheep', 'chicken', 'wolf', 'cat', 'horse', 'rabbit', 'fox', 'villager', 'mooshroom', 'llama',
@@ -29,6 +30,7 @@ const JEV_CHAT_INTENT_QUESTIONS = Object.freeze({
       stay: 'Bảo bot đứng yên tại chỗ chờ.',
       gather_wood: 'Muốn bot đi chặt cây hoặc lấy gỗ.',
       gather_stone: 'Muốn bot đi đào đá hoặc cuội.',
+      gather_coal: 'Muốn bot đi đào than.',
       gather_iron: 'Muốn bot đi đào quặng sắt.',
       farm: 'Muốn bot thu hoạch hoặc trồng trọt ruộng.',
       farm_enderman: 'Muốn bot dựng mái che và nhìn mắt dụ đánh Enderman kiếm ngọc Ender.',
@@ -36,7 +38,35 @@ const JEV_CHAT_INTENT_QUESTIONS = Object.freeze({
       status: 'Hỏi cụ thể chỉ số trang bị / túi đồ / trạng thái kỹ thuật.',
     },
   },
+  prohibition: {
+    type: 'noul',
+    instructions: 'Người chơi đang phủ định/cấm/bảo ĐỪNG làm hành động đó phải không?',
+    criteria: { true: 'Đang cấm hoặc bảo đừng làm.', false: 'Không phải câu cấm.' },
+  },
 });
+
+function buildChatIntentQuestions(ctx) {
+  const baseCriteria = { ...JEV_CHAT_INTENT_QUESTIONS.intent.criteria };
+  if (!ctx?.home?.get?.()) {
+    delete baseCriteria.go_home;
+  }
+  const inv = ctx?.bot?.inventory?.items?.() ?? [];
+  const pickTier = bestPickTier(inv);
+  const hasAnyMaterials = inv.some((i) => {
+    const n = String(i?.name ?? '').toLowerCase();
+    return n.endsWith('_log') || n.endsWith('_planks') || n === 'cobblestone' || n === 'cobbled_deepslate';
+  });
+  if (pickTier === 'none' && !hasAnyMaterials) {
+    delete baseCriteria.gather_iron;
+  }
+  return {
+    intent: {
+      ...JEV_CHAT_INTENT_QUESTIONS.intent,
+      criteria: baseCriteria,
+    },
+    prohibition: JEV_CHAT_INTENT_QUESTIONS.prohibition,
+  };
+}
 
 const ACTION_INTENT_SPECS = Object.freeze({
   follow: { buildReply: ({ self, you }) => `Ok ${self} đi sát theo canh chừng cho ${you} liền!`, command: { type: 'follow' } },
@@ -162,6 +192,7 @@ export function findSafeIdleTreeTarget(bot, { maxDistance = 28, homePos = null, 
   if (logIds.length === 0) return null;
 
   const positions = bot.findBlocks({ matching: logIds, maxDistance, count: 24 }) ?? [];
+  let fallbackFloating = null;
   for (const p of positions) {
     if (homePos && isNearProtectedPoint(p, homePos, 7)) continue;
     if (chestPos && isNearProtectedPoint(p, chestPos, 7)) continue;
@@ -201,9 +232,30 @@ export function findSafeIdleTreeTarget(bot, { maxDistance = 28, homePos = null, 
     if (canopyCount < 2) continue;
 
     const blk = bot.blockAt(p);
-    if (blk && blk.type !== 0) return blk;
+    if (!blk || blk.type === 0) continue;
+
+    let cy = py;
+    for (let step = 0; step < 6; step++) {
+      const belowLog = bot.blockAt(new Vec3(px, cy - 1, pz));
+      const bName = String(belowLog?.name ?? '').toLowerCase();
+      if (NATURAL_LOG_NAMES.includes(bName) || bName.endsWith('_log') || bName.endsWith('_wood') || bName.endsWith('_stem')) {
+        cy--;
+      } else {
+        break;
+      }
+    }
+    const support = bot.blockAt(new Vec3(px, cy - 1, pz));
+    const supportName = String(support?.name ?? '').toLowerCase();
+    const isGrounded = Boolean(
+      support &&
+      support.type !== 0 &&
+      support.boundingBox !== 'empty' &&
+      !supportName.endsWith('_leaves')
+    );
+    if (isGrounded) return blk;
+    if (!fallbackFloating) fallbackFloating = blk;
   }
-  return null;
+  return fallbackFloating;
 }
 
 /**
@@ -730,6 +782,27 @@ export class CompanionManager {
 
     // 14. Natural-language action extraction
     const isProhibition = /\b(?:dung|cam|thoi)\b/.test(norm);
+    if (
+      !isProhibition &&
+      (/\b(?:co go|day go|du go)\b.*\b(?:che|ghep|lam)\b/.test(norm) ||
+        /\b(?:sao khong|sao chua)\s+(?:che|ghep|lam)\b/.test(norm))
+    ) {
+      const upgradePlan = equipment?.planNextGearUpgrade?.();
+      if (upgradePlan?.action === 'craft' && upgradePlan.item) {
+        return {
+          reply: `Ok để ${self} ${upgradePlan.reason || `chế ${upgradePlan.item}`} liền nha!`,
+          command: { type: 'craft', count: upgradePlan.count ?? 1, target: upgradePlan.item },
+        };
+      }
+      const hasWoodNow = items.some((i) => /_(?:log|wood|stem|hyphae|planks)$/.test(String(i?.name ?? '').toLowerCase()));
+      const hasTableNow = items.some((i) => i?.name === 'crafting_table');
+      if (hasWoodNow && !hasTableNow) {
+        return {
+          reply: `Ok để ${self} ghép bàn chế tạo liền nha!`,
+          command: { type: 'craft', count: 1, target: 'crafting_table' },
+        };
+      }
+    }
     const hasExplicitOneLittle = /\b(?:1 it|mot it|1 chut|mot chut|1 ti|mot ti)\b/.test(norm);
     if (!isProhibition && /\b(?:kiem|chat|don|lay)\b.*\b(?:go|cay|cui)\b/.test(norm)) {
       if (hasExplicitOneLittle) {
@@ -765,17 +838,27 @@ export class CompanionManager {
       return this._formatActionIntent('stay', pronouns);
     }
 
-    // 15. Optional Jev System-1 intent fallback
+    // 15. Optional Jev System-1 intent fallback (batched with prohibition check)
     if (llm?.isAvailable?.() && typeof llm.ask === 'function') {
       try {
-        const res = await llm.ask({
+        const questions = buildChatIntentQuestions(this.ctx);
+        const rawRes = await llm.ask({
           state: { message, activeTask, hp, food, isDay },
-          questions: JEV_CHAT_INTENT_QUESTIONS,
+          questions,
           timeoutMs: 1800,
         });
+        const res = pickByDistribution(rawRes);
+        const prohibitionScore = Number(res?.answers?.prohibition?.noul ?? 0);
         const intentChoice = res?.answers?.intent?.choice;
         const intentConf = res?.answers?.intent?.confidence ?? 0;
-        if (intentChoice && intentChoice !== 'chat_casual' && intentConf >= 0.68 && ACTION_INTENT_SPECS[intentChoice]) {
+        if (
+          prohibitionScore < 0.5 &&
+          intentChoice &&
+          intentChoice !== 'chat_casual' &&
+          Object.hasOwn(questions.intent.criteria, intentChoice) &&
+          intentConf >= 0.68 &&
+          ACTION_INTENT_SPECS[intentChoice]
+        ) {
           return this._formatActionIntent(intentChoice, pronouns);
         }
       } catch {}
@@ -870,9 +953,20 @@ export class CompanionManager {
     }
   }
 
+  _hasPendingPlayerPrompt(now = Date.now()) {
+    const st = this.ctx?.state;
+    if (!st) return false;
+    if (st.pendingQuantity && now <= (st.pendingQuantity.expiresAt ?? Infinity)) return true;
+    if (st.pendingAction && now <= (st.pendingAction.expiresAt ?? Infinity)) return true;
+    if (st.pendingBuild) return true;
+    if (now - (st.lastPlayerCommandAt ?? 0) < 2500) return true;
+    return false;
+  }
+
   async tickAutoUpgrade(now = Date.now(), { force = false } = {}) {
     const { bot, combat, survival, equipment, tasks, crafting, config } = this.ctx;
     if (!force && config?.companion?.autoUpgrade === false) return null;
+    if (!force && this._hasPendingPlayerPrompt(now)) return null;
     if (!bot?.entity?.position || combat?.busy || survival?.busy || tasks?.active || bot.isSleeping || bot.currentWindow || bot.targetDigBlock) {
       return null;
     }
@@ -888,10 +982,23 @@ export class CompanionManager {
     this._lastAutoUpgradeAt = now;
     const runUpgrade = async (signal) => {
       try {
+        const craftedInBatch = new Set([plan.item]);
+        const reasons = [plan.reason];
         if (plan.action === 'smelt' && typeof crafting.smeltItem === 'function') {
           await crafting.smeltItem(plan.input ?? plan.item, plan.count ?? 1, signal);
         } else if (typeof crafting.craftItem === 'function') {
           await crafting.craftItem(plan.item, plan.count ?? 1, signal);
+          if (plan.action === 'craft') {
+            for (let extra = 0; extra < 4; extra++) {
+              const nextPlan = equipment.planNextGearUpgrade();
+              if (!nextPlan || nextPlan.action !== 'craft' || craftedInBatch.has(nextPlan.item)) {
+                break;
+              }
+              craftedInBatch.add(nextPlan.item);
+              await crafting.craftItem(nextPlan.item, nextPlan.count ?? 1, signal);
+              if (nextPlan.reason) reasons.push(nextPlan.reason);
+            }
+          }
         } else {
           return false;
         }
@@ -903,12 +1010,14 @@ export class CompanionManager {
         if (config?.companion?.ambientChatter !== false && typeof bot.chat === 'function') {
           const { self } = this._resolvePronouns('');
           const Self = capFirst(self);
-          const msg = `${Self} tự ${plan.reason} rồi nha!`;
+          const msg = `${Self} tự ${reasons.filter(Boolean).join(', ')} rồi nha!`;
           try {
             bot.chat(msg);
             this.ctx.pushChatHistory?.('assistant', msg);
           } catch {}
         }
+        this.ctx.actionLedger?.clearDomain?.('autonomy');
+        this.ctx.actionLedger?.clearDomain?.('option');
         return true;
       } catch (err) {
         this._upgradeFailCooldown.set(plan.item, Date.now() + 25000);
@@ -1001,7 +1110,7 @@ export class CompanionManager {
 
   async tickSurvivalAutonomy(now = Date.now(), { force = false } = {}) {
     const { bot, combat, survival, equipment, tasks, crafting, mining, home, config } = this.ctx;
-    if (this.ctx.state?.pendingQuantity && now <= (this.ctx.state.pendingQuantity.expiresAt ?? 0)) {
+    if (!force && this._hasPendingPlayerPrompt(now)) {
       return null;
     }
     if (!bot?.entity?.position || combat?.busy || survival?.busy || tasks?.active || bot.isSleeping || bot.currentWindow || bot.targetDigBlock) {
@@ -1022,18 +1131,46 @@ export class CompanionManager {
     const pts = foodSupply(items);
 
     const launch = async (kind, taskName, reason, fn, extraMeta = {}) => {
+      const startPos = bot.entity?.position ? { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } : null;
+      const dimension = bot.game?.dimension ?? 'overworld';
       if (!force && now < (this._autonomyFailCooldown.get(kind) ?? 0)) return null;
+      if (!force && this.ctx.actionLedger?.isResting?.('autonomy', kind, startPos, dimension, now)) return null;
       this._lastAutonomyAt = now;
+      const beforeInvTotal = (bot.inventory?.items?.() ?? []).reduce((s, i) => s + (i.count ?? 1), 0);
       const wrapped = async (signal) => {
         try {
           const res = await fn(signal);
+          const afterInvTotal = (bot.inventory?.items?.() ?? []).reduce((s, i) => s + (i.count ?? 1), 0);
           if (res === false) {
-            const cdMs = (kind === 'auto_store' || kind === 'restock') ? 60000 : 25000;
-            this._autonomyFailCooldown.set(kind, Date.now() + cdMs);
+            this._autonomyFailCooldown.set(kind, Date.now() + 8000);
+            this.ctx.actionLedger?.record?.({
+              domain: 'autonomy',
+              key: kind,
+              pos: startPos,
+              dimension,
+              outcome: afterInvTotal !== beforeInvTotal ? 'failed' : 'zero_delta',
+              reason: 'autonomy_deferred',
+            });
+          } else {
+            this.ctx.actionLedger?.record?.({
+              domain: 'autonomy',
+              key: kind,
+              pos: startPos,
+              dimension,
+              outcome: 'progress',
+            });
           }
           return res;
         } catch (err) {
-          this._autonomyFailCooldown.set(kind, Date.now() + 25000);
+          this._autonomyFailCooldown.set(kind, Date.now() + 8000);
+          this.ctx.actionLedger?.record?.({
+            domain: 'autonomy',
+            key: kind,
+            pos: startPos,
+            dimension,
+            outcome: 'failed',
+            reason: err?.message ?? String(err),
+          });
           this.ctx.log?.(`Autonomy (${kind}) deferred: ${err?.message ?? err}`);
           return false;
         }
@@ -1121,7 +1258,7 @@ export class CompanionManager {
       .filter((i) => RAW_COOKABLES.includes(String(i?.name ?? '').toLowerCase()))
       .sort((a, b) => (b.count ?? 1) - (a.count ?? 1))[0];
     const hasFuel = countOf((n) => n === 'coal' || n === 'charcoal' || n.endsWith('_planks') || n === 'planks' || n.endsWith('_log')) >= 1;
-    if (rawStack && (rawStack.count ?? 1) >= 2 && hasFuel && crafting?.smeltItem) {
+    if (rawStack && ((rawStack.count ?? 1) >= 2 || ((rawStack.count ?? 1) >= 1 && pts < 20)) && hasFuel && crafting?.smeltItem) {
       const hasFurnaceItem = allOwned.some((i) => ['furnace', 'smoker'].includes(String(i?.name ?? '').toLowerCase()));
       const furnaceStoneCount = countOf((n) => n === 'cobblestone' || n === 'blackstone' || n === 'cobbled_deepslate');
       const furnaceIds = ['furnace', 'smoker'].map((n) => bot.registry?.blocksByName?.[n]?.id).filter(Boolean);
@@ -1130,7 +1267,7 @@ export class CompanionManager {
         : null;
       if (hasFurnaceItem || furnaceStoneCount >= 8 || Boolean(nearbyFurnace)) {
         return await launch('cook_food', 'nau_thuc_an', 'nấu chín thịt/khoai mang theo', async (signal) => {
-          await crafting.smeltItem(rawStack.name, Math.min(rawStack.count ?? 2, 16), signal);
+          await crafting.smeltItem(rawStack.name, Math.min(rawStack.count ?? 1, 16), signal);
           return true;
         });
       }
@@ -1168,20 +1305,48 @@ export class CompanionManager {
       }
     }
 
+    // 6b. Forage wild sweet berries / melons / glow berries when low on food
+    if (pts < 28 && mining?.forageFood && typeof bot.findBlock === 'function') {
+      const byName = bot.registry?.blocksByName ?? {};
+      const wildIds = ['sweet_berry_bush', 'melon', 'cave_vines', 'cave_vines_plant'].map((n) => byName[n]?.id).filter(Boolean);
+      const nearWild = wildIds.length > 0
+        ? bot.findBlock({
+            matching: (b) => {
+              if (!b || !wildIds.includes(b.type)) return false;
+              if (b.name === 'sweet_berry_bush') {
+                return Number((b.getProperties?.() ?? b.properties ?? {}).age ?? 0) >= 2;
+              }
+              if (b.name === 'cave_vines' || b.name === 'cave_vines_plant') {
+                const props = b.getProperties?.() ?? b.properties ?? {};
+                return props.berries === true || props.berries === 'true';
+              }
+              return true;
+            },
+            maxDistance: 24,
+          })
+        : null;
+      if (nearWild) {
+        return await launch('forage_food', 'hai_thuc_an', 'hái quả/dưa dại kiếm thức ăn', async (signal) => {
+          const res = await mining.forageFood(signal, { includeLeaves: false });
+          return ((res?.gathered ?? 0) + (res?.craftedBread ?? 0)) > 0;
+        });
+      }
+    }
+
     const inNether = String(bot.game?.dimension ?? '').toLowerCase().includes('nether');
     const timeOfDay = bot.time?.timeOfDay;
     const isNight = !inNether && typeof timeOfDay === 'number' && timeOfDay >= 13000 && timeOfDay <= 23000;
-    const huntThreshold = isNight ? 16 : 28;
+    const huntThreshold = isNight ? 20 : 36;
 
     // 7. Hunt nearby adult livestock when running low/proactively in daytime (only if one is actually nearby)
     if (
       pts < huntThreshold &&
       mining?.huntNearbyFoodAnimal &&
       typeof bot.attack === 'function' &&
-      mining?.findNearestFoodAnimal?.(20)
+      mining?.findNearestFoodAnimal?.(36)
     ) {
       const huntRes = await launch('hunt_food', 'san_thu_lay_thit', 'săn thú kiếm thêm thức ăn', async (signal) => {
-        const res = await mining.huntNearbyFoodAnimal(signal);
+        const res = await mining.huntNearbyFoodAnimal(signal, { maxKills: 2, maxDistance: 36 });
         return (res?.kills ?? 0) > 0;
       });
       if (huntRes) return huntRes;
@@ -1425,6 +1590,52 @@ export class CompanionManager {
         }, { autoFarm: true });
         if (tunnelRes) return tunnelRes;
       }
+
+      // 8f. Always seek upgrades until bot has at least full diamond gear
+      if (
+        (pickTier === 'iron' || pickTier === 'diamond') &&
+        equipment?.hasFullDiamondGear?.() === false &&
+        (bot.food ?? 20) >= 14 &&
+        emptySlots > 4
+      ) {
+        const buriedDia = findSafeIdleMineralTarget(
+          bot,
+          ['diamond_ore', 'deepslate_diamond_ore'],
+          { maxDistance: Math.min(24, farmDist), homePos, chestPos, requireExposed: false, maxDepthBelowBot: 24 }
+        );
+        if (buriedDia) {
+          const diaRes = await runAutoGather(
+            'auto_farm_diamond_underground',
+            'tu_farm_kim_cuong',
+            'đào xuống lấy quặng kim cương',
+            'đào xuống kiếm kim cương',
+            buriedDia.name,
+            8
+          );
+          if (diaRes) return diaRes;
+        }
+        if (
+          typeof mining?.digDiamondProspect === 'function' &&
+          (!homePos || Math.hypot(bot.entity.position.x - homePos.x, bot.entity.position.z - homePos.z) > 8)
+        ) {
+          const seekRes = await launch(
+            'auto_seek_diamond',
+            'tu_tim_kim_cuong',
+            'đào xuống tầng sâu tìm kim cương nâng cấp full đồ',
+            async (signal) => {
+              announceAutoFarm('đào sâu tìm kim cương nâng cấp đồ');
+              const r = await mining.digDiamondProspect(signal, { targetY: 11, maxSteps: 10 });
+              if (!(r?.steps > 0)) {
+                this._autonomyFailCooldown.set('auto_seek_diamond', Date.now() + 60000);
+                return false;
+              }
+              return true;
+            },
+            { autoFarm: true }
+          );
+          if (seekRes) return seekRes;
+        }
+      }
     }
 
     return null;
@@ -1491,8 +1702,12 @@ export class CompanionManager {
     const distToOwner = ownerEntity?.position ? bot.entity.position.distanceTo(ownerEntity.position) : null;
     const idleFollowRange = config.companion?.idleFollowRange ?? 6.5;
 
+    // Suppress companion escort / step-back shortly after handing an item to owner
+    // so the bot does not accidentally walk back over and pick up its own drop.
+    const recentlyGaveItem = (now - (this.ctx?.survival?.lastGaveItemAt ?? 0)) < 4500;
+
     // 3. Natural companion escort when owner walks away (release immediately once stopped inside follow range)
-    if (this._escortingOwner && state.idleGoalActive) {
+    if (!recentlyGaveItem && this._escortingOwner && state.idleGoalActive) {
       if (
         distToOwner == null ||
         distToOwner <= 3.8 ||
@@ -1510,6 +1725,8 @@ export class CompanionManager {
       try { bot.pathfinder?.setGoal?.(new goals.GoalFollow(ownerEntity, 3.2), true); } catch {}
       return true;
     }
+
+    if (this._hasPendingPlayerPrompt(now)) return false;
 
     // 4. Polite step-back when crowding owner or standing in front of their crosshair (only when both are stationary)
     const ownerMoving = Math.hypot(ownerEntity?.velocity?.x ?? 0, ownerEntity?.velocity?.z ?? 0) > 0.08;
@@ -1536,7 +1753,7 @@ export class CompanionManager {
       }
     }
 
-    if ((inCrosshair || (!this._escortingOwner && distToOwner != null && distToOwner < 1.35)) && now - this._lastStepBackAt >= 6500) {
+    if (!recentlyGaveItem && (inCrosshair || (!this._escortingOwner && distToOwner != null && distToOwner < 1.35)) && now - this._lastStepBackAt >= 6500) {
       this._lastStepBackAt = now;
       this._escortingOwner = false;
       const stepDist = inCrosshair ? Math.max(2.6, Math.min(3.4, (distToOwner ?? 2.6))) : 2.6;
@@ -1596,7 +1813,20 @@ export class CompanionManager {
     }
 
     // 5b. Autonomous self-upgrade & survival autonomy when safe and idle
+    // Food is Priority #1: when food reserves are low/empty and a food opportunity exists,
+    // run survival food tasks (cook/forage/hunt) BEFORE upgrading gear or mining stone/iron.
     this._tickAutoCloseDoors(now);
+    const invItems = typeof bot.inventory?.items === 'function' ? (bot.inventory.items() ?? []) : [];
+    const foodPts = foodSupply(invItems);
+    const foodValue = bot.food ?? 20;
+    const preferFoodFirst =
+      (foodValue < 16 || foodPts < 20) &&
+      typeof this.ctx?.mining?.hasFoodOpportunityNearby === 'function' &&
+      this.ctx.mining.hasFoodOpportunityNearby();
+    if (preferFoodFirst) {
+      const autonomyFirst = await this.tickSurvivalAutonomy(now);
+      if (autonomyFirst?.started) return true;
+    }
     const upgradeStarted = await this.tickAutoUpgrade(now);
     if (upgradeStarted?.started) return true;
     const autonomyStarted = await this.tickSurvivalAutonomy(now);

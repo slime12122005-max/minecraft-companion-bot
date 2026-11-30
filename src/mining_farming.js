@@ -2,6 +2,7 @@ import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
 import { Vec3 } from 'vec3';
 import { hasPickaxeTier, requiredPickTier } from './readiness.js';
+import { ensureAndEquipToolForBlock, ensureTorchAvailable, findBestToolInInventory, getToolTierRank, pickCraftableToolName } from './survival/tool_helper.js';
 import { raceTimeout } from './survival/constants.js';
 
 const RARE_ORES = ['diamond_ore', 'deepslate_diamond_ore', 'emerald_ore', 'deepslate_emerald_ore', 'ancient_debris'];
@@ -61,6 +62,8 @@ export class MiningFarmingManager {
       isInterrupted = null,
       ensurePickaxe = null,
       setShelterHold = null,
+      memory = null,
+      crafting = null,
       digTimeoutMs = null,
       seedWaitMs = 350,
     } = {}
@@ -74,6 +77,8 @@ export class MiningFarmingManager {
     this.setShelterHold = setShelterHold;
     this.digTimeoutMs = digTimeoutMs;
     this.seedWaitMs = seedWaitMs;
+    this.memory = memory;
+    this.crafting = crafting;
     this.reportedOres = new Map();
     this.lastOreScanAt = 0;
   }
@@ -203,15 +208,23 @@ export class MiningFarmingManager {
     return { safe: true };
   }
 
-  _shouldPlaceTorch(targetFeet, step) {
+  _shouldPlaceTorch(targetFeet, step, lastTorchStep = null) {
     if (typeof this.bot.world?.getBlockLight === 'function') {
       const blockLight = this.bot.world.getBlockLight(targetFeet);
       const skyLight = typeof this.bot.world?.getSkyLight === 'function' ? this.bot.world.getSkyLight(targetFeet) : 0;
       const tod = this.bot.time?.timeOfDay;
       const isNight = this.bot.time?.isDay === false || (typeof tod === 'number' && tod >= 12542 && tod <= 23459);
-      return blockLight < 7 && (skyLight < 7 || isNight);
+      const darkHere = blockLight < 7 && (skyLight < 7 || isNight);
+      if (!darkHere) return false;
+      if (lastTorchStep != null) {
+        return (step - lastTorchStep) >= 10;
+      }
+      return step === 1 || step % 10 === 0 || blockLight < 7;
     }
-    return step % 8 === 0;
+    if (lastTorchStep != null) {
+      return (step - lastTorchStep) >= 10;
+    }
+    return step === 1 || step % 10 === 0;
   }
 
   async digTunnel(length = 16, signal = null) {
@@ -219,15 +232,68 @@ export class MiningFarmingManager {
       throw new Error('Bot chưa sẵn sàng đào hầm.');
     }
 
-    const dir = snapCardinal(this.bot.entity.yaw ?? 0);
-    const start = this.bot.entity.position.floored
-      ? this.bot.entity.position.floored()
-      : new Vec3(Math.floor(this.bot.entity.position.x), Math.floor(this.bot.entity.position.y), Math.floor(this.bot.entity.position.z));
+    const pos = this.bot.entity.position;
+    const dim = String(this.bot.game?.dimension ?? 'overworld').replace(/^minecraft:/, '');
+    let dir = snapCardinal(this.bot.entity.yaw ?? 0);
+    let start = pos.floored
+      ? pos.floored()
+      : new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+    let entrance = { x: start.x, y: start.y, z: start.z };
+    let resumedPoi = null;
+    let lastTorchStep = null;
+
+    if (typeof this.memory?.queryPois === 'function') {
+      const mines = this.memory.queryPois({
+        category: 'mine_shaft',
+        dimension: dim,
+        near: pos,
+        maxDistance: 48,
+        limit: 5,
+      });
+      for (const poi of mines) {
+        const tip = poi?.metadata?.tip;
+        const pDir = poi?.metadata?.dir;
+        if (poi?.metadata?.blocked || !tip || !pDir) continue;
+        try {
+          if (typeof this.bot.pathfinder?.goto === 'function') {
+            await this._gotoSafe(new goals.GoalNear(tip.x + 0.5, tip.y, tip.z + 0.5, 1.5), signal);
+          } else if (this.bot.entity) {
+            this.bot.entity.position = new Vec3(tip.x + 0.5, tip.y, tip.z + 0.5);
+          }
+          const bp = this.bot.entity?.position;
+          if (bp && Math.hypot(bp.x - (tip.x + 0.5), bp.z - (tip.z + 0.5)) <= 2.8 && Math.abs(bp.y - tip.y) <= 2.2) {
+            resumedPoi = poi;
+            dir = { x: Math.sign(pDir.x), z: Math.sign(pDir.z) };
+            start = new Vec3(Math.floor(tip.x), Math.floor(tip.y), Math.floor(tip.z));
+            entrance = poi.metadata.entrance ?? { x: poi.x, y: poi.y, z: poi.z };
+            lastTorchStep = poi.metadata.lastTorchStep ?? null;
+            this.log(`⛏️ Tiếp tục đào đường hầm cũ từ (${start.x}, ${start.y}, ${start.z}).`);
+            break;
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+        if (typeof this.memory?.upsertPoi === 'function') {
+          this.memory.upsertPoi({
+            category: 'mine_shaft',
+            label: poi.label,
+            dimension: dim,
+            x: poi.x,
+            y: poi.y,
+            z: poi.z,
+            metadata: { ...poi.metadata, blocked: true },
+          });
+        }
+      }
+    }
 
     const enforcePickaxe = Boolean(this.ensurePickaxe) ||
       (typeof this.bot.inventory?.items === 'function' && hasPickaxeTier(this.bot.inventory.items() ?? [], 'wood'));
 
     let dugSteps = 0;
+    let lastFeet = start;
+    let stoppedReason = null;
+
     for (let step = 1; step <= length; step++) {
       if (signal?.aborted) throw new Error('Đã hủy');
       while (this.isPaused?.()) {
@@ -241,20 +307,22 @@ export class MiningFarmingManager {
 
       const safety = this._checkTunnelSafe(targetFeet, dir);
       if (!safety.safe) {
-        return { steps: dugSteps, stoppedReason: safety.reason };
+        stoppedReason = safety.reason;
+        break;
       }
       const aheadSafety = this._checkTunnelSafe(aheadCheck);
       if (!aheadSafety.safe) {
-        return { steps: dugSteps, stoppedReason: aheadSafety.reason };
+        stoppedReason = aheadSafety.reason;
+        break;
       }
 
-      for (const pos of [targetHead, targetFeet]) {
+      for (const blkPos of [targetHead, targetFeet]) {
         if (signal?.aborted) throw new Error('Đã hủy');
         while (this.isPaused?.()) {
           if (signal?.aborted) throw new Error('Đã hủy');
           await sleep(200);
         }
-        const block = this.bot.blockAt(pos);
+        const block = this.bot.blockAt(blkPos);
         if (block && block.name !== 'air' && block.diggable !== false) {
           if (enforcePickaxe) {
             const reqTier = requiredPickTier([block.name]);
@@ -263,39 +331,268 @@ export class MiningFarmingManager {
                 await this.ensurePickaxe(reqTier, signal).catch(() => false);
               }
               if (!hasPickaxeTier(this.bot.inventory?.items?.() ?? [], reqTier)) {
-                return { steps: dugSteps, stoppedReason: 'hỏng hoặc hết cuốc đào phù hợp' };
+                stoppedReason = 'hỏng hoặc hết cuốc đào phù hợp';
+                break;
               }
             }
           }
-          if (this.bot.tool?.equipForBlock) {
-            try { await this.bot.tool.equipForBlock(block); } catch {}
+          const toolRes = await ensureAndEquipToolForBlock(this.bot, block, {
+            crafting: this.crafting,
+            signal,
+            allowAutoCraft: Boolean(this.crafting),
+            equipMs: 3000,
+          });
+          if (toolRes?.crafted && typeof this.bot.pathfinder?.goto === 'function') {
+            const bp = this.bot.entity?.position;
+            if (bp && (Math.hypot(bp.x - (lastFeet.x + 0.5), bp.z - (lastFeet.z + 0.5)) > 1.8 || Math.abs(bp.y - lastFeet.y) > 1.5)) {
+              await this._gotoSafe(new goals.GoalBlock(lastFeet.x, lastFeet.y, lastFeet.z), signal);
+            }
           }
           const heldType = this.bot.heldItem?.type ?? null;
           if (typeof block.canHarvest === 'function' && !block.canHarvest(heldType)) {
-            return { steps: dugSteps, stoppedReason: `công cụ hiện tại không đủ cấp để đào ${block.name}` };
+            stoppedReason = `công cụ hiện tại không đủ cấp để đào ${block.name}`;
+            break;
           }
           await this._digSafe(block, signal);
         }
       }
+      if (stoppedReason) break;
 
       await this._gotoSafe(new goals.GoalBlock(targetFeet.x, targetFeet.y, targetFeet.z), signal);
-
+      lastFeet = targetFeet;
       dugSteps++;
 
-      if (this._shouldPlaceTorch(targetFeet, step) && typeof this.bot.placeBlock === 'function') {
+      // Mine exposed/nearby ores within 4.5 blocks at tunnel depth
+      await this._mineTunnelReachableOres(targetFeet, signal);
+
+      const stepTotal = (resumedPoi?.metadata?.stepOffset ?? 0) + step;
+      if (this._shouldPlaceTorch(targetFeet, stepTotal, lastTorchStep) && typeof this.bot.placeBlock === 'function') {
+        await ensureTorchAvailable(this.bot, this.crafting, { minCount: 1, craftCount: 4, signal });
         const torch = (this.bot.inventory?.items?.() ?? []).find(i => i?.name === 'torch');
         const floor = this.bot.blockAt(targetFeet.offset(0, -1, 0));
         if (torch && floor && floor.name !== 'air' && (floor.boundingBox == null || floor.boundingBox === 'block')) {
           try {
             await this.bot.equip(torch, 'hand');
             await this.bot.placeBlock(floor, new Vec3(0, 1, 0));
+            lastTorchStep = stepTotal;
           } catch {}
         }
       }
     }
 
+    if (typeof this.memory?.upsertPoi === 'function' && (dugSteps > 0 || resumedPoi)) {
+      this.memory.upsertPoi({
+        category: 'mine_shaft',
+        label: resumedPoi?.label ?? `mine_${entrance.x}_${entrance.y}_${entrance.z}`,
+        dimension: dim,
+        x: entrance.x,
+        y: entrance.y,
+        z: entrance.z,
+        metadata: {
+          entrance,
+          tip: { x: lastFeet.x, y: lastFeet.y, z: lastFeet.z },
+          dir: { x: dir.x, z: dir.z },
+          inTargetLayer: true,
+          blocked: Boolean(stoppedReason && dugSteps === 0),
+          stepOffset: (resumedPoi?.metadata?.stepOffset ?? 0) + dugSteps,
+          lastTorchStep,
+        },
+      });
+    }
+
+    if (stoppedReason) {
+      return { steps: dugSteps, stoppedReason };
+    }
     this.log(`⛏️ Đã đào hầm xong ${dugSteps} block`);
     return { steps: dugSteps, stoppedReason: null };
+  }
+
+  async _mineTunnelReachableOres(centerFeet, signal = null) {
+    if (!centerFeet || typeof this.bot.blockAt !== 'function') return 0;
+    let mined = 0;
+    const seen = new Set();
+    for (let pass = 0; pass < 6; pass++) {
+      let picked = null;
+      let bestDist = Infinity;
+      for (let dx = -4; dx <= 4; dx++) {
+        for (let dz = -4; dz <= 4; dz++) {
+          for (let dy = -1; dy <= 3; dy++) {
+            const p = centerFeet.offset(dx, dy, dz);
+            const k = `${p.x},${p.y},${p.z}`;
+            if (seen.has(k)) continue;
+            const blk = this.bot.blockAt(p);
+            const bName = String(blk?.name ?? '').toLowerCase();
+            if (!blk || blk.type === 0 || !bName.endsWith('_ore')) continue;
+            const d = Math.hypot(dx, dy, dz);
+            if (d > 4.5 || d >= bestDist) continue;
+            const safety = this._checkTunnelSafe(p);
+            if (!safety.safe) continue;
+            const reqTier = requiredPickTier([bName]);
+            const inv = this.bot.inventory?.items?.() ?? [];
+            if (reqTier !== 'none' && !hasPickaxeTier(inv, reqTier)) continue;
+            picked = { block: blk, pos: p, key: k };
+            bestDist = d;
+          }
+        }
+      }
+      if (!picked) break;
+      seen.add(picked.key);
+      if (bestDist > 2.8 && typeof this.bot.pathfinder?.goto === 'function') {
+        try {
+          await this._gotoSafe(new goals.GoalNear(picked.pos.x, picked.pos.y, picked.pos.z, 2), signal);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          continue;
+        }
+      }
+      try {
+        await ensureAndEquipToolForBlock(this.bot, picked.block, {
+          crafting: this.crafting,
+          signal,
+          allowAutoCraft: Boolean(this.crafting),
+          equipMs: 3000,
+        });
+        await this._digSafe(picked.block, signal);
+        mined++;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+      }
+    }
+    return mined;
+  }
+
+  async digDiamondProspect(signal = null, { targetY = 11, maxSteps = 12 } = {}) {
+    if (!this.bot.entity?.position || typeof this.bot.dig !== 'function') {
+      throw new Error('Bot chưa sẵn sàng đào tìm kim cương.');
+    }
+
+    const pos = this.bot.entity.position;
+    const dim = String(this.bot.game?.dimension ?? 'overworld').replace(/^minecraft:/, '');
+    let dir = snapCardinal(this.bot.entity.yaw ?? 0);
+    let cur = pos.floored
+      ? pos.floored()
+      : new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+    let entrance = { x: cur.x, y: cur.y, z: cur.z };
+    let resumedPoi = null;
+    let lastTorchStep = null;
+    let stepOffset = 0;
+
+    if (typeof this.memory?.queryPois === 'function') {
+      const mines = this.memory.queryPois({
+        category: 'mine_shaft',
+        dimension: dim,
+        near: pos,
+        maxDistance: 48,
+        limit: 5,
+      });
+      for (const poi of mines) {
+        const tip = poi?.metadata?.tip;
+        const pDir = poi?.metadata?.dir;
+        if (poi?.metadata?.blocked || !tip || !pDir) continue;
+        try {
+          if (typeof this.bot.pathfinder?.goto === 'function') {
+            await this._gotoSafe(new goals.GoalNear(tip.x + 0.5, tip.y, tip.z + 0.5, 1.5), signal);
+          } else if (this.bot.entity) {
+            this.bot.entity.position = new Vec3(tip.x + 0.5, tip.y, tip.z + 0.5);
+          }
+          resumedPoi = poi;
+          dir = { x: Math.sign(pDir.x), z: Math.sign(pDir.z) };
+          cur = new Vec3(Math.floor(tip.x), Math.floor(tip.y), Math.floor(tip.z));
+          entrance = poi.metadata.entrance ?? { x: poi.x, y: poi.y, z: poi.z };
+          lastTorchStep = poi.metadata.lastTorchStep ?? null;
+          stepOffset = poi.metadata.stepOffset ?? 0;
+          break;
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+      }
+    }
+
+    let dugSteps = 0;
+    if (cur.y > targetY + 2) {
+      for (let step = 1; step <= maxSteps && cur.y > targetY; step++) {
+        if (signal?.aborted) throw new Error('Đã hủy');
+        while (this.isPaused?.()) {
+          if (signal?.aborted) throw new Error('Đã hủy');
+          await sleep(200);
+        }
+
+        const nx = cur.x + dir.x;
+        const ny = cur.y - 1;
+        const nz = cur.z + dir.z;
+        const nextFeet = new Vec3(nx, ny, nz);
+        const safety = this._checkTunnelSafe(nextFeet, dir);
+        if (!safety.safe) break;
+
+        let failed = false;
+        for (const dy of [2, 1, 0]) {
+          const blkPos = new Vec3(nx, ny + dy, nz);
+          const blk = this.bot.blockAt(blkPos);
+          if (blk && blk.name !== 'air' && blk.diggable !== false) {
+            await ensureAndEquipToolForBlock(this.bot, blk, {
+              crafting: this.crafting,
+              signal,
+              allowAutoCraft: Boolean(this.crafting),
+              equipMs: 3000,
+            });
+            const heldType = this.bot.heldItem?.type ?? null;
+            if (typeof blk.canHarvest === 'function' && !blk.canHarvest(heldType)) {
+              failed = true;
+              break;
+            }
+            await this._digSafe(blk, signal);
+          }
+        }
+        if (failed) break;
+
+        await this._gotoSafe(new goals.GoalBlock(nx, ny, nz), signal);
+        cur = nextFeet;
+        dugSteps++;
+
+        await this._mineTunnelReachableOres(cur, signal);
+        const stepTotal = stepOffset + step;
+        if (this._shouldPlaceTorch(cur, stepTotal, lastTorchStep) && typeof this.bot.placeBlock === 'function') {
+          await ensureTorchAvailable(this.bot, this.crafting, { minCount: 1, craftCount: 4, signal });
+          const torch = (this.bot.inventory?.items?.() ?? []).find((i) => i?.name === 'torch');
+          const floor = this.bot.blockAt(cur.offset(0, -1, 0));
+          if (torch && floor && floor.name !== 'air' && (floor.boundingBox == null || floor.boundingBox === 'block')) {
+            try {
+              await this.bot.equip(torch, 'hand');
+              await this.bot.placeBlock(floor, new Vec3(0, 1, 0));
+              lastTorchStep = stepTotal;
+            } catch {}
+          }
+        }
+      }
+
+      if (typeof this.memory?.upsertPoi === 'function' && (dugSteps > 0 || resumedPoi)) {
+        this.memory.upsertPoi({
+          category: 'mine_shaft',
+          label: resumedPoi?.label ?? `mine_${entrance.x}_${entrance.y}_${entrance.z}`,
+          dimension: dim,
+          x: entrance.x,
+          y: entrance.y,
+          z: entrance.z,
+          metadata: {
+            entrance,
+            tip: { x: cur.x, y: cur.y, z: cur.z },
+            dir: { x: dir.x, z: dir.z },
+            inTargetLayer: cur.y <= targetY + 2,
+            blocked: dugSteps === 0,
+            stepOffset: stepOffset + dugSteps,
+            lastTorchStep,
+          },
+        });
+      }
+    }
+
+    if (cur.y <= targetY + 2) {
+      const tunnelRes = await this.digTunnel(Math.max(4, maxSteps), signal);
+      dugSteps += tunnelRes?.steps ?? 0;
+    }
+
+    this.log(`💎 Đã đào dò tầng kim cương (tiến ${dugSteps} bước, độ sâu Y=${cur.y}).`);
+    return { steps: dugSteps, reachedDiamondLayer: cur.y <= targetY + 2 };
   }
 
   _isMatureCrop(block) {
@@ -542,8 +839,8 @@ export class MiningFarmingManager {
     return { dug };
   }
 
-  findNearestFoodAnimal(maxDistance = 20) {
-    const FOOD_ANIMALS = new Set(['cow', 'pig', 'sheep', 'chicken', 'mooshroom', 'rabbit']);
+  findNearestFoodAnimal(maxDistance = 36) {
+    const FOOD_ANIMALS = new Set(['cow', 'pig', 'sheep', 'chicken', 'mooshroom', 'rabbit', 'cod', 'salmon']);
     const pos = this.bot.entity?.position;
     if (!pos) return null;
 
@@ -560,52 +857,232 @@ export class MiningFarmingManager {
       .sort((a, b) => pos.distanceTo(a.position) - pos.distanceTo(b.position))[0] ?? null;
   }
 
-  async huntNearbyFoodAnimal(signal = null) {
-    const target = this.findNearestFoodAnimal(20);
-    if (!target || typeof this.bot.attack !== 'function') return { hunted: null, kills: 0 };
+  hasFoodOpportunityNearby(maxDistance = 36) {
+    if (this.hasMatureCropsNearby?.(16)) return true;
+    if (this.findNearestFoodAnimal(maxDistance)) return true;
+    if (typeof this.bot.findBlock === 'function') {
+      const byName = this.bot.registry?.blocksByName ?? {};
+      const ids = ['sweet_berry_bush', 'melon', 'cave_vines', 'cave_vines_plant', 'hay_block']
+        .map((n) => byName[n]?.id)
+        .filter(Boolean);
+      if (ids.length > 0) {
+        const blk = this.bot.findBlock({
+          matching: (b) => {
+            if (!b || !ids.includes(b.type)) return false;
+            if (b.name === 'sweet_berry_bush') {
+              const props = b.getProperties?.() ?? b.properties ?? {};
+              return Number(props.age ?? 0) >= 2;
+            }
+            if (b.name === 'cave_vines' || b.name === 'cave_vines_plant') {
+              const props = b.getProperties?.() ?? b.properties ?? {};
+              return props.berries === true || props.berries === 'true';
+            }
+            return true;
+          },
+          maxDistance: 24,
+        });
+        if (blk) return true;
+      }
+    }
+    return false;
+  }
 
-    let lastPos = target.position;
+  async huntNearbyFoodAnimal(signal = null, { maxKills = 1, maxDistance = 36 } = {}) {
+    if (typeof this.bot.attack !== 'function') return { hunted: null, kills: 0 };
+    let kills = 0;
+    let lastName = null;
     const waitMs = this.seedWaitMs === 0 ? 10 : 650;
 
-    for (let hit = 0; hit < 10; hit++) {
-      if (signal?.aborted) throw new Error('Đã hủy');
-      while (this.isPaused?.()) {
+    for (let k = 0; k < maxKills; k++) {
+      const target = this.findNearestFoodAnimal(maxDistance);
+      if (!target) break;
+      lastName = target.name;
+      let lastPos = target.position;
+
+      // Auto-craft sword (or upgrade wooden sword to stone/iron) when materials exist
+      const curItems = this.bot.inventory?.items?.() ?? [];
+      const curSword = findBestToolInInventory(this.bot, 'sword');
+      const curSwordRank = getToolTierRank(curSword);
+      const hasAnyAxe = Boolean(findBestToolInInventory(this.bot, 'axe'));
+      if (this.crafting?.craftItem && (curSwordRank === 0 ? !hasAnyAxe || pickCraftableToolName('sword', curItems, { bot: this.bot, minTierRank: 2 }) : curSwordRank < 5)) {
+        const craftSword = pickCraftableToolName('sword', curItems, {
+          bot: this.bot,
+          minTierRank: curSwordRank > 0 ? curSwordRank + 1 : 1,
+        });
+        if (craftSword) {
+          await this.crafting.craftItem(craftSword, 1, signal).catch(() => {});
+        }
+      }
+
+      for (let hit = 0; hit < 10; hit++) {
         if (signal?.aborted) throw new Error('Đã hủy');
-        await sleep(200);
-      }
-      const live = target.id != null ? (this.bot.entities?.[target.id] ?? null) : target;
-      if (!live || !live.position || (live.health !== undefined && live.health <= 0)) break;
-      lastPos = live.position;
+        while (this.isPaused?.()) {
+          if (signal?.aborted) throw new Error('Đã hủy');
+          await sleep(200);
+        }
+        const live = target.id != null ? (this.bot.entities?.[target.id] ?? null) : target;
+        if (!live || !live.position || (live.health !== undefined && live.health <= 0)) break;
+        lastPos = live.position;
 
-      if (this.bot.entity?.position && this.bot.entity.position.distanceTo(live.position) > 2.8) {
-        await this._gotoSafe(new goals.GoalNear(live.position.x, live.position.y, live.position.z, 2), signal);
+        if (this.bot.entity?.position && this.bot.entity.position.distanceTo(live.position) > 2.8) {
+          await this._gotoSafe(new goals.GoalNear(live.position.x, live.position.y, live.position.z, 2), signal);
+        }
+
+        const weapon = findBestToolInInventory(this.bot, 'sword') ?? findBestToolInInventory(this.bot, 'axe');
+        if (weapon && typeof this.bot.equip === 'function' && this.bot.heldItem?.name !== weapon.name) {
+          try { await this.bot.equip(weapon, 'hand'); } catch {}
+        }
+        if (typeof this.bot.lookAt === 'function') {
+          try { await this.bot.lookAt(live.position.offset(0, 0.7, 0), true); } catch {}
+        }
+        await this.bot.attack(live);
+        await sleep(waitMs);
       }
 
-      const items = this.bot.inventory?.items?.() ?? [];
-      const weapon = items.find((i) => i?.name?.endsWith('_sword')) ?? items.find((i) => i?.name?.endsWith('_axe'));
-      if (weapon && typeof this.bot.equip === 'function' && this.bot.heldItem?.name !== weapon.name) {
-        try { await this.bot.equip(weapon, 'hand'); } catch {}
+      if (lastPos && this.bot.pathfinder?.goto) {
+        await sleep(this.seedWaitMs === 0 ? 10 : 250);
+        if (!signal?.aborted) {
+          try {
+            await this._gotoSafe(new goals.GoalNear(lastPos.x, lastPos.y, lastPos.z, 0.8), signal);
+          } catch (err) {
+            if (signal?.aborted) throw err;
+          }
+        }
       }
-      if (typeof this.bot.lookAt === 'function') {
-        try { await this.bot.lookAt(live.position.offset(0, 0.7, 0), true); } catch {}
-      }
-      await this.bot.attack(live);
-      await sleep(waitMs);
+      kills++;
     }
 
-    if (lastPos && this.bot.pathfinder?.goto) {
-      await sleep(this.seedWaitMs === 0 ? 10 : 250);
-      if (!signal?.aborted) {
-        try {
-          await this._gotoSafe(new goals.GoalNear(lastPos.x, lastPos.y, lastPos.z, 0.8), signal);
-        } catch (err) {
-          if (signal?.aborted) throw err;
+    if (kills > 0) this.log(`🥩 Đã săn ${kills} con ${lastName} lấy thịt.`);
+    return { hunted: lastName, kills };
+  }
+
+  async forageFood(signal = null, { includeLeaves = true } = {}) {
+    let gathered = 0;
+    let hunted = 0;
+    let craftedBread = 0;
+    let cooked = 0;
+
+    // 1. Mature crops nearby -> bread
+    if (this.hasMatureCropsNearby?.(16)) {
+      const farmRes = await this.farmCrops(signal, { forageSeeds: false }).catch(() => ({ harvested: 0 }));
+      gathered += farmRes?.harvested ?? 0;
+    }
+
+    // 2. Wild sweet berries, melons, glow berries
+    if (typeof this.bot.findBlocks === 'function') {
+      const byName = this.bot.registry?.blocksByName ?? {};
+      const forageIds = ['sweet_berry_bush', 'melon', 'cave_vines', 'cave_vines_plant']
+        .map((n) => byName[n]?.id)
+        .filter(Boolean);
+      if (forageIds.length > 0) {
+        const positions = this.bot.findBlocks({ matching: forageIds, maxDistance: 24, count: 16 });
+        for (const p of positions) {
+          if (signal?.aborted) throw new Error('Đã hủy');
+          const b = this.bot.blockAt?.(p);
+          if (!b) continue;
+          if (b.name === 'sweet_berry_bush') {
+            const age = Number((b.getProperties?.() ?? b.properties ?? {}).age ?? 0);
+            if (age < 2) continue;
+            if (this.bot.entity?.position?.distanceTo(p) > 3.2) {
+              await this._gotoSafe(new goals.GoalNear(p.x, p.y, p.z, 2), signal);
+            }
+            if (typeof this.bot.activateBlock === 'function') {
+              await this.bot.activateBlock(b).catch(() => {});
+              gathered++;
+            } else if (typeof this.bot.dig === 'function') {
+              await this._digSafe(b, signal).catch(() => {});
+              gathered++;
+            }
+            continue;
+          }
+          if (b.name === 'cave_vines' || b.name === 'cave_vines_plant') {
+            const props = b.getProperties?.() ?? b.properties ?? {};
+            if (props.berries !== true && props.berries !== 'true') continue;
+            if (this.bot.entity?.position?.distanceTo(p) > 3.2) {
+              await this._gotoSafe(new goals.GoalNear(p.x, p.y, p.z, 2), signal);
+            }
+            if (typeof this.bot.activateBlock === 'function') {
+              await this.bot.activateBlock(b).catch(() => {});
+              gathered++;
+            }
+            continue;
+          }
+          if (b.name === 'melon') {
+            if (this.bot.entity?.position?.distanceTo(p) > 3.2) {
+              await this._gotoSafe(new goals.GoalNear(p.x, p.y, p.z, 2), signal);
+            }
+            await ensureAndEquipToolForBlock(this.bot, b, { crafting: this.crafting, signal, equipMs: 2500 });
+            await this._digSafe(b, signal).catch(() => {});
+            gathered++;
+          }
         }
       }
     }
 
-    this.log(`🥩 Đã săn ${target.name} lấy thịt.`);
-    return { hunted: target.name, kills: 1 };
+    // 3. Hay bales -> wheat -> bread
+    if (gathered === 0 && typeof this.bot.findBlock === 'function') {
+      const hayId = this.bot.registry?.blocksByName?.hay_block?.id;
+      if (hayId && this.bot.findBlock({ matching: hayId, maxDistance: 24 })) {
+        const hayRes = await this.harvestHayBales(3, signal).catch(() => ({ dug: 0 }));
+        if ((hayRes?.dug ?? 0) > 0) {
+          gathered += hayRes.dug;
+          if (this.crafting?.craftItem) {
+            const hCnt = (this.bot.inventory?.items?.() ?? []).reduce((s, i) => (i?.name === 'hay_block' ? s + (i.count ?? 1) : s), 0);
+            if (hCnt >= 1) await this.crafting.craftItem('wheat', Math.min(hCnt, 3) * 9, signal).catch(() => {});
+          }
+        }
+      }
+    }
+    if (this.crafting?.craftItem) {
+      const wheatCnt = (this.bot.inventory?.items?.() ?? []).reduce((s, i) => (i?.name === 'wheat' ? s + (i.count ?? 1) : s), 0);
+      if (wheatCnt >= 3) {
+        const batches = Math.floor(wheatCnt / 3);
+        await this.crafting.craftItem('bread', batches, signal).catch(() => {});
+        craftedBread += batches;
+      }
+    }
+
+    // 4. Hunt food animals + smelt raw meat if furnace & fuel available
+    if (gathered === 0 && craftedBread === 0) {
+      const huntRes = await this.huntNearbyFoodAnimal(signal, { maxKills: 2, maxDistance: 36 });
+      hunted += huntRes?.kills ?? 0;
+    }
+
+    if (this.crafting?.smeltItem) {
+      const RAW = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'salmon', 'cod', 'potato'];
+      const inv = this.bot.inventory?.items?.() ?? [];
+      const raw = inv.find((i) => RAW.includes(String(i?.name ?? '').toLowerCase()) && (i?.count ?? 1) >= 1);
+      const hasFuel = inv.some((i) => {
+        const n = String(i?.name ?? '').toLowerCase();
+        return n === 'coal' || n === 'charcoal' || n.endsWith('_planks') || n.endsWith('_log');
+      });
+      if (raw && hasFuel) {
+        await this.crafting.smeltItem(raw.name, Math.min(raw.count ?? 1, 16), signal)
+          .then((r) => { cooked += r?.count ?? 1; })
+          .catch(() => {});
+      }
+    }
+
+    // 5. Fallback: oak / dark_oak leaves for apples when still empty-handed
+    if (includeLeaves && gathered === 0 && hunted === 0 && craftedBread === 0 && typeof this.bot.findBlocks === 'function') {
+      const byName = this.bot.registry?.blocksByName ?? {};
+      const leafIds = ['oak_leaves', 'dark_oak_leaves'].map((n) => byName[n]?.id).filter(Boolean);
+      if (leafIds.length > 0) {
+        const leaves = this.bot.findBlocks({ matching: leafIds, maxDistance: 16, count: 6 });
+        for (const p of leaves) {
+          if (signal?.aborted) throw new Error('Đã hủy');
+          const b = this.bot.blockAt?.(p);
+          if (!b || b.type === 0) continue;
+          if (this.bot.entity?.position?.distanceTo(p) > 3.5) {
+            await this._gotoSafe(new goals.GoalNear(p.x, p.y, p.z, 2), signal).catch(() => {});
+          }
+          await this._digSafe(b, signal).catch(() => {});
+          gathered++;
+        }
+      }
+    }
+
+    return { gathered, hunted, craftedBread, cooked };
   }
 
   _pickRoofBlockItem() {

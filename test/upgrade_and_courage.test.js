@@ -174,8 +174,9 @@ test('EquipmentManager handles worn durability, junk disposal, and self-upgrade 
   assert.ok(!dropped.includes('iron_ingot'));
   assert.ok(!dropped.includes('iron_pickaxe'));
 
-  // Upgrade planner wants diamond_sword first when no healthy diamond sword is owned (or shield / diamond_chestplate)
-  // Notice inventory has nearly-broken diamond_sword (rank 4 exists so swordRank=4), shield missing + iron+woods absent -> diamond_chestplate!
+  // Upgrade planner puts diamond_pickaxe (#1 priority) before diamond_sword / diamond_axe / diamond_chestplate
+  assert.equal(eq.planNextGearUpgrade()?.item, 'diamond_pickaxe');
+  items.push({ name: 'diamond_pickaxe', count: 1 }, { name: 'diamond_axe', count: 1 });
   const plan = eq.planNextGearUpgrade();
   assert.equal(plan?.action, 'craft');
   assert.equal(plan?.item, 'diamond_chestplate');

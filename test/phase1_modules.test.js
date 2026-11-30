@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { BotStateMachine, SESSION_STATES } from '../src/session/state_machine.js';
 import { ConnectionManager } from '../src/session/connection_manager.js';
 import { HealthWatchdog } from '../src/session/health_watchdog.js';
-import { scanNearbyThreats } from '../src/survival/threat_radar.js';
 
 test('BotStateMachine transitions and syncs states in strict priority order', () => {
   const sm = new BotStateMachine();
@@ -123,27 +122,4 @@ test('HealthWatchdog escalates recoveryStage (0 -> 1 -> 2 -> 3), honors exempt, 
   st = wd.recordTick(14200, { pos: p0, activeTask: true, exempt: true });
   assert.equal(st.stuck, false);
   assert.equal(st.recoveryStage, 0);
-});
-
-test('scanNearbyThreats ignores passive/friendly entities and scores hostiles and creepers', () => {
-  const bot = {
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    players: {
-      araslime: { entity: { position: { x: 6, y: 64, z: 0 } } },
-    },
-    entities: {
-      1: { id: 1, name: 'cow', position: { x: 2, y: 64, z: 0 } },
-      2: { id: 2, type: 'player', name: 'araslime', position: { x: 6, y: 64, z: 0 } },
-      3: { id: 3, name: 'item', position: { x: 1, y: 64, z: 0 } },
-      4: { id: 4, name: 'zombie', position: { x: 7, y: 64, z: 0 } },
-      5: { id: 5, name: 'creeper', position: { x: 4, y: 64, z: 0 } },
-    },
-  };
-
-  const summary = scanNearbyThreats(bot, { radius: 16, ownerName: 'araslime' });
-  assert.equal(summary.count, 2);
-  assert.equal(summary.closest.name, 'creeper');
-  assert.equal(summary.nearestCreeper.id, 5);
-  assert.equal(summary.ownerThreat.name, 'zombie');
-  assert.equal(summary.dangerLevel, 'high');
 });

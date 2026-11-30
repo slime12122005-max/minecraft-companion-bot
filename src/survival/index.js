@@ -1,6 +1,6 @@
 import { resolveCandidateNames } from './constants.js';
 import { bestFood, emergencyHeal, autoEat } from './nutrition.js';
-import { isOnFire, isInLava, isNether, handleHazards, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
+import { isOnFire, isInLava, isNether, handleHazards, escapeContactHazard, isContactHazardBlock, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
 import {
   ITEM_DESPAWN_MS,
   DEFAULT_MAX_DEATH_DISTANCE,
@@ -10,6 +10,7 @@ import {
   clearDeath,
   checkHealthAlerts,
   pickupNearbyItem,
+  isSafePickupSpot,
   checkAutoReturnCondition,
   checkAutoReturn,
   saveWaypoint,
@@ -18,7 +19,6 @@ import {
   isSafeSleepDimension,
   findSafeSleepBed,
 } from './shelter_routine.js';
-import { scanNearbyThreats } from './threat_radar.js';
 import {
   gotoWithTimeout,
   digWithTimeout,
@@ -34,7 +34,7 @@ import {
 } from './gather_tree.js';
 import { ensurePickaxe, gather, giveToOwner, countTargetItems } from './gather.js';
 
-export { resolveCandidateNames, scanNearbyThreats, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls };
+export { resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, isSafePickupSpot };
 
 export class SurvivalManager {
   constructor(bot, config = {}, { memory = null, home = null, crafting = null, log = () => {} } = {}) {
@@ -55,11 +55,9 @@ export class SurvivalManager {
     this.pendingWaterPickupAt = 0;
     this.lastWebDigAt = 0;
     this.lastSuffocationDigAt = 0;
+    this.lastContactHazardAt = 0;
     this._hazardJumpActive = false;
-    this._lastTrackPos = null;
-    this._lastTrackAt = 0;
     this._lastUnstuckAt = 0;
-    this._unstuckCount = 0;
     this._unstuckDir = 1;
     this._unstuckTimers = new Set();
     this._unstuckWaiters = new Set();
@@ -114,8 +112,6 @@ export class SurvivalManager {
   pickupNearbyItem(opts) { return pickupNearbyItem(this, opts); }
   checkAutoReturnCondition(opts) { return checkAutoReturnCondition(this, opts); }
   checkAutoReturn(opts) { return checkAutoReturn(this, opts); }
-
-  scanThreats(opts) { return scanNearbyThreats(this.bot, opts); }
 
   ensurePickaxe(tier, signal) { return ensurePickaxe(this, tier, signal); }
   countMatchingItems(targetText) { return countTargetItems(this, targetText); }

@@ -2,7 +2,9 @@ import { cleanTargetPhrase, normalizeText } from './commands.js';
 
 export const CRAFT_ALIASES = {
   'ban che tao': 'crafting_table',
+  'ban ghep': 'crafting_table',
   'crafting table': 'crafting_table',
+  table: 'crafting_table',
   'lo nung': 'furnace',
   furnace: 'furnace',
   ruong: 'chest',
@@ -18,6 +20,24 @@ export const CRAFT_ALIASES = {
   'van go': 'oak_planks',
   van: 'oak_planks',
   planks: 'oak_planks',
+  'van soi': 'oak_planks',
+  'van go soi': 'oak_planks',
+  'van bach duong': 'birch_planks',
+  'van go bach duong': 'birch_planks',
+  'van thong': 'spruce_planks',
+  'van go thong': 'spruce_planks',
+  'van van sam': 'spruce_planks',
+  'van go van sam': 'spruce_planks',
+  'van rung': 'jungle_planks',
+  'van go rung': 'jungle_planks',
+  'van keo': 'acacia_planks',
+  'van go keo': 'acacia_planks',
+  'van soi sam': 'dark_oak_planks',
+  'van go soi sam': 'dark_oak_planks',
+  'van anh dao': 'cherry_planks',
+  'van go anh dao': 'cherry_planks',
+  'van duoc': 'mangrove_planks',
+  'van go duoc': 'mangrove_planks',
   khien: 'shield',
   shield: 'shield',
   cung: 'bow',
@@ -44,9 +64,17 @@ export const CRAFT_ALIASES = {
   'riu da': 'stone_axe',
   'riu sat': 'iron_axe',
   'riu kim cuong': 'diamond_axe',
+  'xeng': 'stone_shovel',
+  'seng': 'stone_shovel',
+  'shovel': 'stone_shovel',
   'xeng go': 'wooden_shovel',
+  'seng go': 'wooden_shovel',
   'xeng da': 'stone_shovel',
+  'seng da': 'stone_shovel',
   'xeng sat': 'iron_shovel',
+  'seng sat': 'iron_shovel',
+  'xeng kim cuong': 'diamond_shovel',
+  'seng kim cuong': 'diamond_shovel',
   'mu sat': 'iron_helmet',
   'giap sat': 'iron_chestplate',
   'quan sat': 'iron_leggings',
@@ -103,14 +131,89 @@ export const FUEL_VALUES = [
 
 export const LOG_TO_PLANKS = {
   oak_log: 'oak_planks',
+  oak_wood: 'oak_planks',
+  stripped_oak_log: 'oak_planks',
+  stripped_oak_wood: 'oak_planks',
   birch_log: 'birch_planks',
+  birch_wood: 'birch_planks',
+  stripped_birch_log: 'birch_planks',
+  stripped_birch_wood: 'birch_planks',
   spruce_log: 'spruce_planks',
+  spruce_wood: 'spruce_planks',
+  stripped_spruce_log: 'spruce_planks',
+  stripped_spruce_wood: 'spruce_planks',
   jungle_log: 'jungle_planks',
+  jungle_wood: 'jungle_planks',
+  stripped_jungle_log: 'jungle_planks',
+  stripped_jungle_wood: 'jungle_planks',
   acacia_log: 'acacia_planks',
+  acacia_wood: 'acacia_planks',
+  stripped_acacia_log: 'acacia_planks',
+  stripped_acacia_wood: 'acacia_planks',
   dark_oak_log: 'dark_oak_planks',
+  dark_oak_wood: 'dark_oak_planks',
+  stripped_dark_oak_log: 'dark_oak_planks',
+  stripped_dark_oak_wood: 'dark_oak_planks',
   cherry_log: 'cherry_planks',
+  cherry_wood: 'cherry_planks',
+  stripped_cherry_log: 'cherry_planks',
+  stripped_cherry_wood: 'cherry_planks',
   mangrove_log: 'mangrove_planks',
+  mangrove_wood: 'mangrove_planks',
+  stripped_mangrove_log: 'mangrove_planks',
+  stripped_mangrove_wood: 'mangrove_planks',
+  pale_oak_log: 'pale_oak_planks',
+  pale_oak_wood: 'pale_oak_planks',
+  stripped_pale_oak_log: 'pale_oak_planks',
+  stripped_pale_oak_wood: 'pale_oak_planks',
+  crimson_stem: 'crimson_planks',
+  crimson_hyphae: 'crimson_planks',
+  stripped_crimson_stem: 'crimson_planks',
+  stripped_crimson_hyphae: 'crimson_planks',
+  warped_stem: 'warped_planks',
+  warped_hyphae: 'warped_planks',
+  stripped_warped_stem: 'warped_planks',
+  stripped_warped_hyphae: 'warped_planks',
+  bamboo_block: 'bamboo_planks',
+  stripped_bamboo_block: 'bamboo_planks',
 };
+
+const PLANK_SOURCES = (() => {
+  const map = new Map();
+  for (const [logName, plankName] of Object.entries(LOG_TO_PLANKS)) {
+    if (!map.has(plankName)) map.set(plankName, []);
+    map.get(plankName).push(logName);
+  }
+  return map;
+})();
+
+function plankYieldForLog(logName) {
+  return logName === 'bamboo_block' || logName === 'stripped_bamboo_block' ? 2 : 4;
+}
+
+function selectBestPlankVariant(inventoryItems = []) {
+  const totals = new Map();
+  for (const item of inventoryItems ?? []) {
+    const rawName = item?.name?.toLowerCase?.();
+    const count = Math.max(0, Number(item?.count ?? 0));
+    if (!rawName || count <= 0) continue;
+    if (LOG_TO_PLANKS[rawName]) {
+      const plank = LOG_TO_PLANKS[rawName];
+      totals.set(plank, (totals.get(plank) ?? 0) + count * plankYieldForLog(rawName));
+    } else if (rawName.endsWith('_planks')) {
+      totals.set(rawName, (totals.get(rawName) ?? 0) + count);
+    }
+  }
+  let bestPlank = null;
+  let bestUnits = 0;
+  for (const [plank, units] of totals.entries()) {
+    if (units > bestUnits) {
+      bestUnits = units;
+      bestPlank = plank;
+    }
+  }
+  return bestPlank ?? 'oak_planks';
+}
 
 export const SMELT_OUTPUT_TO_INPUT = Object.freeze({
   iron_ingot: { smeltTarget: 'sat', inputs: ['raw_iron', 'iron_ore', 'deepslate_iron_ore'] },
@@ -121,7 +224,7 @@ export const SMELT_OUTPUT_TO_INPUT = Object.freeze({
   charcoal: { smeltTarget: 'than go', inputs: ['oak_log', 'birch_log', 'spruce_log'] },
 });
 
-const STANDARD_RECIPES = {
+export const STANDARD_RECIPES = {
   oak_planks: { yields: 4, table: false, ingredients: { oak_log: 1 } },
   stick: { yields: 4, table: false, ingredients: { oak_planks: 2 } },
   crafting_table: { yields: 1, table: false, ingredients: { oak_planks: 4 } },
@@ -143,6 +246,10 @@ const STANDARD_RECIPES = {
   stone_axe: { yields: 1, table: true, ingredients: { cobblestone: 3, stick: 2 } },
   iron_axe: { yields: 1, table: true, ingredients: { iron_ingot: 3, stick: 2 } },
   diamond_axe: { yields: 1, table: true, ingredients: { diamond: 3, stick: 2 } },
+  wooden_shovel: { yields: 1, table: true, ingredients: { oak_planks: 1, stick: 2 } },
+  stone_shovel: { yields: 1, table: true, ingredients: { cobblestone: 1, stick: 2 } },
+  iron_shovel: { yields: 1, table: true, ingredients: { iron_ingot: 1, stick: 2 } },
+  diamond_shovel: { yields: 1, table: true, ingredients: { diamond: 1, stick: 2 } },
   iron_helmet: { yields: 1, table: true, ingredients: { iron_ingot: 5 } },
   iron_chestplate: { yields: 1, table: true, ingredients: { iron_ingot: 8 } },
   iron_leggings: { yields: 1, table: true, ingredients: { iron_ingot: 7 } },
@@ -159,11 +266,7 @@ export function resolveCraftName(targetText, botRegistry = null, inventoryItems 
   const norm = cleanTargetPhrase(normalizeText(targetText).replace(/^\d+\s+(?=\S)/, ''));
   if (!norm) return null;
   if (norm === 'van go' || norm === 'van' || norm === 'planks') {
-    for (const item of inventoryItems) {
-      const plank = LOG_TO_PLANKS[item?.name?.toLowerCase()];
-      if (plank) return plank;
-    }
-    return 'oak_planks';
+    return selectBestPlankVariant(inventoryItems);
   }
   if (CRAFT_ALIASES[norm]) return CRAFT_ALIASES[norm];
   const snake = norm.replace(/\s+/g, '_');
@@ -190,6 +293,17 @@ export function planCraftDependencies(targetName, count = 1, inventoryItems = []
     have.set(key, (have.get(key) ?? 0) + (item.count ?? 1));
   }
 
+  const preferredPlank = selectBestPlankVariant(inventoryItems);
+  const resolvePlankRecipe = (plankName) => {
+    const sources = PLANK_SOURCES.get(plankName) ?? ['oak_log'];
+    const bestLog = sources.find(src => (have.get(src) ?? 0) > 0) ?? sources[0];
+    return {
+      yields: plankYieldForLog(bestLog),
+      table: false,
+      ingredients: { [bestLog]: 1 },
+    };
+  };
+
   let hasTable = (have.get('crafting_table') ?? 0) > 0;
   let hasFurnace = (have.get('furnace') ?? 0) > 0;
   const steps = [];
@@ -209,7 +323,17 @@ export function planCraftDependencies(targetName, count = 1, inventoryItems = []
     }
     visiting.add(item);
 
-    const recipe = STANDARD_RECIPES[item];
+    const baseRecipe = item.endsWith('_planks') && PLANK_SOURCES.has(item)
+      ? resolvePlankRecipe(item)
+      : STANDARD_RECIPES[item];
+    const recipe = baseRecipe && baseRecipe.ingredients?.oak_planks && item !== 'oak_planks'
+      ? {
+          ...baseRecipe,
+          ingredients: Object.fromEntries(
+            Object.entries(baseRecipe.ingredients).map(([k, v]) => [k === 'oak_planks' ? preferredPlank : k, v])
+          ),
+        }
+      : baseRecipe;
     if (recipe) {
       const batches = Math.ceil(missing / recipe.yields);
       if (recipe.table && !hasTable) {

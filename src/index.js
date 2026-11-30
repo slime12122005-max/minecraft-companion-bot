@@ -55,8 +55,28 @@ function loadDshCredentials() {
 loadDshCredentials();
 
 export function resolveApiKeyEnv(llmCfg = {}) {
-  const custom = String(llmCfg?.apiKeyEnv || '').trim();
-  return custom || 'TYPESAFE_API_KEY';
+  const explicit = String(llmCfg?.apiKeyEnv || '').trim();
+  const provider = String(llmCfg?.provider || '').trim().toLowerCase();
+  if (explicit && !(provider === 'openrouter' && explicit === 'TYPESAFE_API_KEY')) {
+    return explicit;
+  }
+  if (provider === 'openrouter') return 'OPENROUTER_API_KEY';
+  return 'TYPESAFE_API_KEY';
+}
+
+export function resolveLlmRuntime(llmCfg = {}, env = process.env) {
+  const explicitProvider = String(llmCfg?.provider || '').trim().toLowerCase();
+  const configuredEnv = resolveApiKeyEnv(llmCfg);
+  if (explicitProvider === 'openrouter') {
+    return { provider: 'openrouter', apiKeyEnv: configuredEnv, apiKey: env?.[configuredEnv] };
+  }
+  if (env?.[configuredEnv]) {
+    return { provider: 'typesafe', apiKeyEnv: configuredEnv, apiKey: env[configuredEnv] };
+  }
+  if (configuredEnv === 'TYPESAFE_API_KEY' && env?.OPENROUTER_API_KEY) {
+    return { provider: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', apiKey: env.OPENROUTER_API_KEY };
+  }
+  return { provider: 'typesafe', apiKeyEnv: configuredEnv, apiKey: undefined };
 }
 
 async function runDoctor() {
@@ -250,12 +270,12 @@ async function main() {
   }
   const autoLanEnabled = !cliPort && !cliHostRaw && Boolean(config.minecraft.autoDiscoverLan || hasAutoLanFlag());
 
-  const apiKeyEnv = resolveApiKeyEnv(config.llm);
-  const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+  const llmRuntime = resolveLlmRuntime(config.llm);
   const llm = new LLMClient({
+    provider: llmRuntime.provider,
     model: config.llm.model,
     baseUrl: config.llm.baseUrl,
-    apiKey,
+    apiKey: llmRuntime.apiKey,
     timeoutMs: config.llm.timeoutMs,
     maxRequestsPerMin: config.llm.maxRequestsPerMin,
   });
@@ -312,6 +332,14 @@ async function main() {
       mobs: [],
       items: [],
       blocks: {},
+    }),
+    onGetOptions: () => ({
+      ok: true,
+      connected: false,
+      position: null,
+      dimension: null,
+      options: [],
+      actionLedger: null,
     }),
     getInbox: ({ sinceId = 0, limit = 30, source = null } = {}) => {
       if (source === 'sidecar') sidecarPolled = true;

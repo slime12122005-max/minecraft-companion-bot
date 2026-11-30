@@ -1,3 +1,4 @@
+import { estimateCombatExchange } from '../llm.js';
 import {
   evaluateThreatScore,
   isHostileThreat,
@@ -155,7 +156,7 @@ export class CombatController {
     if (!this.config.enabled) return;
     const now = Date.now();
 
-    if (this._isFallingDangerously() && now >= this.fallWaterCooldownUntil) {
+    if (this._isFallingDangerously() && now >= this.fallWaterCooldownUntil && this._findInventoryItem(name => name.includes('water_bucket'))) {
       this.fallWaterCooldownUntil = now + 2000;
       this._setBusy(true);
       await this._emergencyWater();
@@ -285,12 +286,14 @@ export class CombatController {
     if (!isComplex) return;
 
     this.lastJevedAt = now;
+    const armorMit = Number((this.lastArmorMitigation ?? this.equipment?.armorMitigation?.() ?? 0).toFixed(3));
     const jevState = {
       health,
       food: this.bot.food ?? 20,
       saturation: this.bot.saturation ?? 0,
       inWater: Boolean(this.bot.entity?.isInWater),
       closeCount,
+      armorMitigation: armorMit,
       threatScore: threatAssessment?.score ?? null,
       threatPosture: threatAssessment?.posture ?? null,
       inventory: this._inventorySummary(),
@@ -302,6 +305,7 @@ export class CombatController {
       canCrit: Boolean(this.config.crit && !this.bot.entity?.isInWater),
       shield: this._hasShield(),
     };
+    jevState.estimate = estimateCombatExchange(jevState);
 
     this._jev = Promise.resolve(this.jev.chooseCombat(jevState))
       .then(decision => {
@@ -315,6 +319,8 @@ export class CombatController {
             danger: decision.danger ?? null,
             urgentRetreat: decision.urgentRetreat ?? null,
             probabilities: decision.probabilities ?? null,
+            noneGood: Boolean(decision.noneGood),
+            served: decision.served ?? null,
             at: this.lastDecisionAt,
           };
           if (decision.confidence != null || decision.danger != null) {

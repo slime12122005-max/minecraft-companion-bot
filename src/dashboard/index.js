@@ -25,6 +25,7 @@ export class DashboardServer {
     onControl = null,
     onInventoryAction = null,
     onGetNearby = null,
+    onGetOptions = null,
     getInbox = null,
     onSay = null,
     onMacro = null,
@@ -44,6 +45,7 @@ export class DashboardServer {
     this.onControl = onControl;
     this.onInventoryAction = onInventoryAction;
     this.onGetNearby = onGetNearby;
+    this.onGetOptions = onGetOptions;
     this.getInbox = getInbox;
     this.onSay = onSay;
     this.onMacro = onMacro;
@@ -258,6 +260,17 @@ export class DashboardServer {
         const data = this.onScratchpad
           ? await this.onScratchpad({ action: 'get' })
           : { ok: true, action: 'get', scratchpad: null, summary: null };
+        this._sendJson(res, 200, data);
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/options') {
+        if (this.authToken && !this._hasValidToken(req, url)) {
+          return this._sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+        }
+        const data = this.onGetOptions
+          ? await this.onGetOptions()
+          : { ok: true, connected: false, position: null, dimension: null, options: [], actionLedger: null };
         this._sendJson(res, 200, data);
         return;
       }

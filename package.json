@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Minecraft Java (1.8.8 - 1.21.x+) AI companion bot: Antigravity MCP brain, single-tab Orchestrator auto-dev, Jev tactical support, smart loot & survival autonomy",
+  "description": "Minecraft Java (1.8.8 - 1.21.11+) AI companion bot: Antigravity MCP brain, single-tab Orchestrator auto-dev, bounded options & Jev tactical advisor, ActionLedger, smart loot & co-op survival autonomy",
   "homepage": "https://github.com/slime12122005-max/minecraft-companion-bot",
   "repository": {
     "type": "git",

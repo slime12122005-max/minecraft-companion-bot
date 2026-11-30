@@ -388,6 +388,24 @@ export async function handleBasicCommand(ctx, parsed, { username, reply, parentS
       return true;
     }
 
+    case 'wake': {
+      const activeSleep = tasks.active?.task?.name;
+      if (activeSleep === 'ngu_cung_chu' || activeSleep === 'ngu') {
+        ctx.stopCurrentTask('Lệnh thức dậy');
+      }
+      if (bot.isSleeping && typeof bot.wake === 'function') {
+        try {
+          await bot.wake();
+          await say('Đã dậy rồi nè!', { kind: 'final' });
+        } catch (err) {
+          await say(`Không thể thức dậy: ${err.message}`, { kind: 'error' });
+        }
+      } else {
+        await say('Mình đang thức sẵn rồi.', { kind: 'final' });
+      }
+      return true;
+    }
+
     case 'recover_death': {
       state.stayPut = false;
       ctx.companion?.stopIdleMotion?.();

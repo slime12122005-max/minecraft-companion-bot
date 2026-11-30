@@ -1,7 +1,10 @@
 import { handleBasicCommand } from './command_handlers_basic.js';
 import { handleComplexCommand } from './command_handlers_complex.js';
 import { cleanTargetPhrase, normalizeText } from '../commands.js';
+import { planCraftDependencies, resolveCraftName, STANDARD_RECIPES } from '../crafting_recipes.js';
 import { resolveCandidateNames } from '../survival/index.js';
+import { TASK_TIERS } from '../tasks.js';
+import { buildExecutableOptions } from '../executable_options.js';
 
 const RESOURCE_DISPLAY_LABELS = {
   go: 'gỗ',
@@ -52,6 +55,52 @@ export function createCommandDispatcher(ctx) {
     return lastPollAt > 0 && (Date.now() - lastPollAt) < 15000;
   }
 
+  async function acquireMissingCraftableItem(targetText, count, signal, isPaused) {
+    if (typeof survival?.gather !== 'function') return false;
+    const invItems = bot.inventory?.items?.() ?? [];
+    const steps = planCraftDependencies(targetText, count, invItems);
+    const missingSteps = steps.filter((s) => s.action === 'missing');
+    if (missingSteps.length === 0) return false;
+
+    let gatheredAny = false;
+    for (const step of missingSteps) {
+      const item = String(step.item ?? '').toLowerCase();
+      let gatherQuery = null;
+      let gatherQty = Math.max(1, step.count ?? 1);
+      if (item.endsWith('_log')) {
+        gatherQuery = 'gỗ';
+        gatherQty = Math.max(gatherQty, 3);
+      } else if (item.endsWith('_planks')) {
+        gatherQuery = 'gỗ';
+        gatherQty = Math.max(Math.ceil(gatherQty / 4), 2);
+      } else if (item === 'stick') {
+        gatherQuery = 'gỗ';
+        gatherQty = Math.max(Math.ceil(gatherQty / 8), 2);
+      } else if (item === 'cobblestone' || item === 'cobbled_deepslate' || item === 'stone') {
+        gatherQuery = 'đá';
+        gatherQty = Math.max(gatherQty, 3);
+      } else if (item === 'coal') {
+        gatherQuery = 'than';
+      } else if (item === 'raw_iron') {
+        gatherQuery = 'quặng sắt';
+      }
+      if (!gatherQuery) continue;
+      try {
+        await survival.gather(gatherQuery, gatherQty, signal, { isPaused });
+        gatheredAny = true;
+      } catch {}
+    }
+
+    for (const step of steps) {
+      if (step.action === 'smelt' && typeof crafting?.smeltItem === 'function') {
+        await crafting.smeltItem(step.item, step.count, signal).catch(() => {});
+      }
+    }
+    return gatheredAny;
+  }
+
+  const WORKSTATION_NAMES = new Set(['crafting_table', 'furnace', 'smoker', 'blast_furnace', 'chest', 'barrel']);
+
   async function dispatchParsedCommand(parsed, username, reply, parentSignal = null, chatCtx = null) {
     let escalatedFailure = false;
 
@@ -60,6 +109,16 @@ export function createCommandDispatcher(ctx) {
       const skipTypes = new Set(['confirm', 'cancel', 'dashboard_on', 'dashboard_off', 'scratchpad_status', 'scratchpad_clear']);
       if (skipTypes.has(parsed?.type)) return false;
       escalatedFailure = true;
+      const pos = bot.entity?.position ?? null;
+      const dim = bot.game?.dimension ?? 'overworld';
+      ctx.actionLedger?.record?.({
+        domain: 'task',
+        key: `${parsed?.type ?? 'unknown'}:${parsed?.target ?? ''}`,
+        pos,
+        dimension: dim,
+        outcome: 'failed',
+        reason: String(errorText ?? '').slice(0, 120),
+      });
       const userReq = String(chatCtx?.userMessage ?? '').trim();
       ctx.pushInbox?.({
         kind: 'alert',
@@ -72,6 +131,8 @@ export function createCommandDispatcher(ctx) {
         target: parsed?.target ?? null,
         count: parsed?.count ?? null,
         error: String(errorText ?? ''),
+        triedHere: ctx.actionLedger?.summarizeRegion?.(pos, dim) ?? null,
+        recoveryOptions: buildExecutableOptions(ctx, { maxOptions: 5 }),
         message: `Lệnh "${userReq || parsed?.type}" của ${username} chưa làm ngay được (${errorText}). Hãy tự suy luận và giải quyết bằng mc_plan_execute / mc_command / mc_run_macro / mc_smelt (lấy đồ từ rương, đào nguyên liệu còn thiếu, nung quặng, chế tạo công cụ trung gian) rồi trả lời tự nhiên bằng mc_say.`,
       });
       return isAntigravityOnline();
@@ -88,7 +149,7 @@ export function createCommandDispatcher(ctx) {
       }
       if (chatCtx?.onOutcome) {
         if (kind === 'final' || kind === 'error') {
-          chatCtx.onOutcome(text);
+          chatCtx.onOutcome(text, { kind });
           return Promise.resolve();
         }
       }
@@ -96,6 +157,25 @@ export function createCommandDispatcher(ctx) {
       return Promise.resolve();
     };
     const errorReply = (msg) => { say(msg, { kind: 'error' }).catch(() => {}); };
+
+    const PASSIVE_COMMAND_TYPES = new Set([
+      'status',
+      'help',
+      'list_waypoints',
+      'scratchpad_status',
+      'dashboard_on',
+      'dashboard_off',
+      'unknown',
+      'greet',
+      'ack',
+    ]);
+    if (!parentSignal && parsed?.type && !PASSIVE_COMMAND_TYPES.has(parsed.type)) {
+      state.lastPlayerCommandAt = Date.now();
+      ctx.companion?.stopIdleMotion?.();
+      if (tasks.active && ((tasks.active.priority ?? TASK_TIERS.PLAYER) < TASK_TIERS.PLAYER || tasks.active.task?.autoFarm)) {
+        ctx.stopCurrentTask?.('Nhường mệnh lệnh cao nhất của chủ', { clearQueue: true });
+      }
+    }
 
     const isNeedsCountChain =
       parsed.type === 'chain' &&
@@ -138,15 +218,90 @@ export function createCommandDispatcher(ctx) {
         say(`Đang chế tạo ${parsed.count} ${parsed.target}.`, { kind: 'start', isStale: () => done });
         await ctx.runStepTask({ name: 'che_tao', reason: 'Lệnh chế tạo', target: parsed.target }, async (signal) => {
           try {
-            const res = await crafting.craftItem(parsed.target, parsed.count, signal);
+            const isPaused = ctx.isWorkPaused ?? (() => combat.busy || tasks.paused || survival.busy);
+            let res;
+            try {
+              res = await crafting.craftItem(parsed.target, parsed.count, signal);
+            } catch (craftErr) {
+              if (/Thiếu nguyên liệu/i.test(String(craftErr?.message ?? '')) && typeof survival?.gather === 'function') {
+                const acquired = await acquireMissingCraftableItem(parsed.target, parsed.count, signal, isPaused);
+                if (!acquired) throw craftErr;
+                res = await crafting.craftItem(parsed.target, parsed.count, signal);
+              } else {
+                throw craftErr;
+              }
+            }
             done = true;
             state.lastIntentionalItemGainAt = Date.now();
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: `craft:${parsed.target}`,
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
+            if (/_(pickaxe|axe|sword|shovel)$/.test(String(res?.name ?? '').toLowerCase())) {
+              ctx.actionLedger?.clearDomain?.('autonomy');
+              ctx.actionLedger?.clearDomain?.('option');
+            }
+            if (parsed.autoDeliver && !WORKSTATION_NAMES.has(res.name) && typeof survival?.giveToOwner === 'function') {
+              const given = await survival.giveToOwner(username, res.name, res.count, signal, { isPaused }).catch(() => null);
+              if (given?.count > 0) {
+                if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
+                await say(`Đã chế tạo và đưa bạn ${given.count} ${given.name}.`, { kind: 'final' });
+                return;
+              }
+            }
             if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
             await say(`Đã chế tạo xong ${res.count} ${res.name}.`, { kind: 'final' });
           } finally {
             done = true;
           }
         }, { onAbort: () => { done = true; bot.pathfinder?.setGoal?.(null); }, errPrefix: 'Không chế tạo được', onError: errorReply }, parentSignal, reply);
+        return;
+      }
+
+      case 'forage_food': {
+        state.stayPut = false;
+        ctx.companion?.stopIdleMotion?.();
+        let done = false;
+        if (!parentSignal) {
+          ctx.scratchpad?.startSingleCommand(parsed, { resumingRecovery: Boolean(chatCtx?.resumingRecovery) });
+        }
+        say('Đang đi tìm, hái quả, săn thú kiếm thức ăn.', { kind: 'start', isStale: () => done });
+        await ctx.runStepTask({ name: 'kiem_do_an', reason: 'Lệnh kiếm đồ ăn' }, async (signal) => {
+          try {
+            const res = await mining.forageFood(signal);
+            done = true;
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: 'forage_food:',
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
+            if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
+            const isPaused = ctx.isWorkPaused ?? (() => combat.busy || tasks.paused || survival.busy);
+            if (parsed.autoDeliver && typeof survival?.giveToOwner === 'function') {
+              const delivered = await survival.giveToOwner(username, 'do an', 'all', signal, { isPaused }).catch(() => null);
+              if (delivered?.count > 0) {
+                await say(`Đã kiếm và đưa bạn ${delivered.count} ${delivered.name}.`, { kind: 'final' });
+                return;
+              }
+            }
+            const parts = [];
+            if (res.gathered > 0) parts.push(`hái/thu ${res.gathered}`);
+            if (res.craftedBread > 0) parts.push(`làm ${res.craftedBread} bánh mì`);
+            if (res.hunted > 0) parts.push(`săn ${res.hunted} thú`);
+            if (res.cooked > 0) parts.push(`nướng ${res.cooked} đồ ăn`);
+            await say(
+              parts.length > 0 ? `Đã kiếm được đồ ăn (${parts.join(', ')}).` : 'Chưa thấy thêm nguồn đồ ăn nào gần đây.',
+              { kind: 'final' }
+            );
+          } finally {
+            done = true;
+          }
+        }, { onAbort: () => { done = true; bot.pathfinder?.setGoal?.(null); }, errPrefix: 'Lỗi khi kiếm đồ ăn', onError: errorReply }, parentSignal, reply);
         return;
       }
 
@@ -160,6 +315,13 @@ export function createCommandDispatcher(ctx) {
           try {
             const res = await crafting.smeltItem(parsed.target, parsed.count, signal);
             done = true;
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: `smelt:${parsed.target}`,
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
             if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
             await say(
               res.requested && res.count < res.requested
@@ -203,6 +365,13 @@ export function createCommandDispatcher(ctx) {
           try {
             const res = await mining.digTunnel(parsed.length, signal);
             done = true;
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: 'tunnel:',
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
             if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
             await say(res.stoppedReason
               ? `Dừng đào hầm sau ${res.steps} block vì ${res.stoppedReason}.`
@@ -234,6 +403,13 @@ export function createCommandDispatcher(ctx) {
           try {
             const res = await mining.farmCrops(signal, { forageSeeds: true });
             done = true;
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: 'farm:',
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
             if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
             if ((res.foragedSeeds ?? 0) > 0) {
               await say(`Đã thu hoạch ${res.harvested} cây, đập cỏ kiếm thêm ${res.foragedSeeds} hạt và gieo lại ${res.replanted} hạt.`, { kind: 'final' });
@@ -271,6 +447,13 @@ export function createCommandDispatcher(ctx) {
           try {
             const res = await mining.farmEndermen(parsed.count ?? 8, { countMode: parsed.countMode ?? 'kills' }, signal);
             done = true;
+            ctx.actionLedger?.record?.({
+              domain: 'task',
+              key: 'farm_enderman:',
+              pos: bot.entity?.position,
+              dimension: bot.game?.dimension,
+              outcome: 'progress',
+            });
             if (!signal.aborted && !parentSignal) ctx.scratchpad?.completeActive();
             if (res.kills === 0 && res.pearlsGained === 0) {
               const spotDesc = res.shelterKind === 'tree' ? 'gốc cây' : 'mái che 3x3';
@@ -397,6 +580,49 @@ export function createCommandDispatcher(ctx) {
             }, parentSignal, reply);
             return;
           }
+        }
+        const resolvedCraftName = resolveCraftName(parsed.target, bot.registry, bot.inventory?.items?.() ?? []);
+        const isCraftableRecipe = Boolean(
+          resolvedCraftName && (STANDARD_RECIPES[resolvedCraftName] || resolvedCraftName.endsWith('_planks'))
+        );
+        if (haveNow === 0 && isCraftableRecipe && typeof crafting?.craftItem === 'function') {
+          let done = false;
+          const wantQty = parsed.count === 'all' ? 1 : Math.max(1, Number(parsed.count) || 1);
+          say(`Trong túi chưa có ${label}, để mình kiếm nguyên liệu/chế tạo rồi đưa bạn nha!`, { kind: 'start', isStale: () => done });
+          await ctx.runStepTask({ name: 'che_tao_va_dua', reason: 'Chế tạo đồ rồi đưa chủ', target: parsed.target, count: wantQty }, async (signal) => {
+            try {
+              const isPaused = ctx.isWorkPaused ?? (() => combat.busy || tasks.paused || survival.busy);
+              try {
+                await crafting.craftItem(resolvedCraftName, wantQty, signal);
+              } catch (craftErr) {
+                if (/Thiếu nguyên liệu/i.test(String(craftErr?.message ?? '')) && typeof survival?.gather === 'function') {
+                  const acquired = await acquireMissingCraftableItem(resolvedCraftName, wantQty, signal, isPaused);
+                  if (!acquired) throw craftErr;
+                  await crafting.craftItem(resolvedCraftName, wantQty, signal);
+                } else {
+                  throw craftErr;
+                }
+              }
+              done = true;
+              state.lastIntentionalItemGainAt = Date.now();
+              const giveAmount = parsed.count === 'all' ? 'all' : wantQty;
+              const given = await survival.giveToOwner(username, parsed.target, giveAmount, signal, { isPaused });
+              await say(`Đã đưa bạn ${given.count} ${given.name}.`, { kind: 'final' });
+            } finally {
+              done = true;
+              if (!parentSignal && !combat.busy && !tasks.paused) tasks.active?.onResume?.();
+            }
+          }, {
+            onAbort: () => {
+              done = true;
+              bot.collectBlock?.cancelTask?.().catch?.(() => {});
+              bot.stopDigging?.();
+              bot.pathfinder?.setGoal?.(null);
+            },
+            errPrefix: `Không chế tạo để đưa ${label} được`,
+            onError: errorReply,
+          }, parentSignal, reply);
+          return;
         }
         try {
           const isPaused = ctx.isWorkPaused ?? (() => combat.busy || tasks.paused || survival.busy);

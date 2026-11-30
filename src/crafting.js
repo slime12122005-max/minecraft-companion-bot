@@ -11,9 +11,85 @@ import {
 
 export { resolveCraftName, resolveSmeltInputs, planCraftDependencies };
 
-const REPLACEABLE_NAMES = new Set(['air', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'snow']);
-const INVALID_SUPPORT_NAMES = new Set(['air', 'water', 'lava', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'snow']);
+const REPLACEABLE_NAMES = new Set([
+  'air', 'cave_air', 'void_air',
+  'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern',
+  'snow', 'dead_bush', 'leaf_litter', 'wildflowers', 'pink_petals',
+]);
+const INVALID_SUPPORT_NAMES = new Set([
+  'air', 'cave_air', 'void_air',
+  'water', 'flowing_water', 'lava', 'flowing_lava',
+  'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern',
+  'snow', 'dead_bush', 'leaf_litter', 'wildflowers', 'pink_petals',
+]);
+const CLEARABLE_FOLIAGE_NAMES = new Set([
+  'dandelion', 'poppy', 'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern',
+  'dead_bush', 'leaf_litter', 'wildflowers', 'pink_petals', 'snow', 'vine',
+]);
 const SLEEP = ms => new Promise(r => setTimeout(r, ms));
+
+async function withTimeout(promise, ms, label = 'Timeout') {
+  const target = Promise.resolve(promise);
+  target.catch(() => {});
+  if (!(ms > 0)) return await target;
+  let timer = null;
+  try {
+    return await Promise.race([
+      target,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error(label), { name: 'Timeout' })), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function installCraftClickSyncGuard(bot) {
+  if (!bot?._client || typeof bot.clickWindow !== 'function' || bot._craftClickGuardInstalled) {
+    return;
+  }
+  bot._craftClickGuardInstalled = true;
+  const origClickWindow = bot.clickWindow;
+  bot.clickWindow = async function guardedClickWindow(slot, mouseButton, mode) {
+    const win = bot.currentWindow || bot.inventory;
+    const waitsSlot0 = !bot.supportFeature?.('transactionPacketExists') && win && (
+      (win.type === 'minecraft:inventory' && slot >= 0 && slot <= 4) ||
+      (win.type === 'minecraft:crafting' && slot >= 0 && slot <= 9)
+    );
+    if (!waitsSlot0) {
+      return await origClickWindow.call(bot, slot, mouseButton, mode);
+    }
+
+    let settled = false;
+    let syncTimer = null;
+    let fallbackTimer = null;
+    if (typeof bot._syncWindow === 'function') {
+      syncTimer = setTimeout(() => {
+        if (!settled) {
+          bot._syncWindow(win).catch(() => {});
+        }
+      }, 85);
+      syncTimer.unref?.();
+    }
+    fallbackTimer = setTimeout(() => {
+      if (!settled && typeof win.emit === 'function') {
+        const slot0 = win.slots?.[0] ?? null;
+        win.emit('updateSlot:0', slot0, slot0);
+      }
+    }, 1200);
+    fallbackTimer.unref?.();
+
+    try {
+      return await origClickWindow.call(bot, slot, mouseButton, mode);
+    } finally {
+      settled = true;
+      if (syncTimer) clearTimeout(syncTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+    }
+  };
+}
 
 export class CraftManager {
   constructor(bot, config = {}, { log = () => {}, isPaused = null, isInterrupted = null, home = null } = {}) {
@@ -23,6 +99,70 @@ export class CraftManager {
     this.isPaused = isPaused;
     this.isInterrupted = isInterrupted ?? (() => Boolean(this.isPaused?.()));
     this.home = home;
+    this._needsInventoryReset = false;
+    this._craftQueue = Promise.resolve();
+    installCraftClickSyncGuard(bot);
+  }
+
+  _enqueueCraft(fn) {
+    const run = this._craftQueue.then(fn, fn);
+    this._craftQueue = run.catch(() => {});
+    return run;
+  }
+
+  _prioritizeRecipes(recipes, craftsNeeded = 1) {
+    if (!Array.isArray(recipes) || recipes.length <= 1) return recipes;
+    const scored = recipes.map((recipe, index) => {
+      const missing = (recipe.delta ?? []).filter(d => d.count < 0);
+      let allReadyNow = 1;
+      let feasibleCount = 0;
+      let supplyScore = 0;
+
+      for (const ing of missing) {
+        const req = Math.abs(ing.count) * craftsNeeded;
+        const haveDirect = this._countItem(ing.id);
+        if (haveDirect < req) allReadyNow = 0;
+
+        let craftableFromSub = 0;
+        if (haveDirect < req && typeof this.bot.recipesAll === 'function') {
+          const subRecipes = this.bot.recipesAll(ing.id, null, false) ?? [];
+          for (const sub of subRecipes) {
+            if (sub.requiresTable) continue;
+            const subMissing = (sub.delta ?? []).filter(d => d.count < 0);
+            if (subMissing.length === 0) continue;
+            let maxBatches = Infinity;
+            for (const subIng of subMissing) {
+              if (subIng.id === ing.id) { maxBatches = 0; break; }
+              const batches = Math.floor(this._countItem(subIng.id) / Math.abs(subIng.count));
+              if (batches < maxBatches) maxBatches = batches;
+            }
+            if (Number.isFinite(maxBatches) && maxBatches > 0) {
+              craftableFromSub += maxBatches * (sub.result?.count ?? 1);
+            }
+          }
+        }
+
+        const totalSupply = haveDirect + craftableFromSub;
+        if (totalSupply >= req) {
+          feasibleCount += 1;
+          supplyScore += 1000 + Math.min(500, haveDirect * 10 + craftableFromSub);
+        } else if (totalSupply > 0) {
+          supplyScore += Math.min(200, totalSupply);
+        }
+      }
+
+      const fullyFeasible = missing.length > 0 && feasibleCount === missing.length ? 1 : 0;
+      return { recipe, index, allReadyNow, fullyFeasible, feasibleCount, supplyScore };
+    });
+
+    scored.sort((a, b) =>
+      (b.allReadyNow - a.allReadyNow) ||
+      (b.fullyFeasible - a.fullyFeasible) ||
+      (b.feasibleCount - a.feasibleCount) ||
+      (b.supplyScore - a.supplyScore) ||
+      (a.index - b.index)
+    );
+    return scored.map(s => s.recipe);
   }
 
   _isFarFromHome(pos) {
@@ -79,9 +219,37 @@ export class CraftManager {
     if (signal?.aborted) throw new Error('Đã hủy');
   }
 
+  _overlapsAnyEntity(targetPos) {
+    const tx = Math.floor(targetPos.x);
+    const ty = Math.floor(targetPos.y);
+    const tz = Math.floor(targetPos.z);
+    const checkEntityPos = (ep) => {
+      if (!ep || !Number.isFinite(ep.x) || !Number.isFinite(ep.y) || !Number.isFinite(ep.z)) return false;
+      const exMin = ep.x - 0.32;
+      const exMax = ep.x + 0.32;
+      const eyMin = ep.y;
+      const eyMax = ep.y + 1.8;
+      const ezMin = ep.z - 0.32;
+      const ezMax = ep.z + 0.32;
+      return exMax > tx && exMin < tx + 1 && eyMax > ty && eyMin < ty + 1 && ezMax > tz && ezMin < tz + 1;
+    };
+    if (checkEntityPos(this.bot.entity?.position)) return true;
+    for (const e of Object.values(this.bot.entities ?? {})) {
+      if (e && checkEntityPos(e.position)) return true;
+    }
+    return false;
+  }
+
+  _isValidUtilitySupport(below) {
+    if (!below || below.type === 0 || below.boundingBox === 'empty') return false;
+    const bName = below.name?.toLowerCase?.() ?? '';
+    if (!bName || INVALID_SUPPORT_NAMES.has(bName) || bName.endsWith('_leaves')) return false;
+    return true;
+  }
+
   async _placeUtilityBlock(itemName) {
-    const item = (this.bot.inventory?.items?.() ?? []).find(i => i?.name === itemName);
-    if (!item || !this.bot.entity?.position || typeof this.bot.blockAt !== 'function') return null;
+    const findItem = () => (this.bot.inventory?.items?.() ?? []).find(i => i?.name === itemName);
+    if (!findItem() || !this.bot.entity?.position || typeof this.bot.blockAt !== 'function') return null;
 
     const base = this.bot.entity.position.floored ? this.bot.entity.position.floored() : new Vec3(
       Math.floor(this.bot.entity.position.x),
@@ -89,22 +257,165 @@ export class CraftManager {
       Math.floor(this.bot.entity.position.z)
     );
 
+    const offsets = [];
+    const seen = new Set();
+    const addOffset = (dx, dy, dz) => {
+      const k = `${dx},${dy},${dz}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      offsets.push([dx, dy, dz]);
+    };
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [0, 2]]) {
-      const targetPos = base.offset(dx, 0, dz);
-      const belowPos = base.offset(dx, -1, dz);
+      addOffset(dx, 0, dz);
+    }
+    const extraOffsets = [];
+    for (const dy of [0, -1, 1]) {
+      for (let dx = -3; dx <= 3; dx++) {
+        for (let dz = -3; dz <= 3; dz++) {
+          const d = Math.hypot(dx, dz);
+          if (d < 1 || d > 3.2) continue;
+          if (seen.has(`${dx},${dy},${dz}`)) continue;
+          extraOffsets.push({ dx, dy, dz, d });
+        }
+      }
+    }
+    extraOffsets.sort((a, b) => (Math.abs(a.dy) - Math.abs(b.dy)) || (a.d - b.d));
+    for (const o of extraOffsets) addOffset(o.dx, o.dy, o.dz);
+
+    const tryPlaceAt = async (targetPos, below, clearFirst = false) => {
+      const item = findItem();
+      if (!item) return null;
+      if (clearFirst && typeof this.bot.dig === 'function') {
+        const curTarget = this.bot.blockAt(targetPos);
+        if (curTarget && curTarget.type !== 0) {
+          await withTimeout(this.bot.dig(curTarget), 4000).catch(() => {});
+        }
+      }
+      const liveItem = findItem();
+      if (!liveItem) return null;
+      await this.bot.equip(liveItem, 'hand');
+      const placePromise = typeof this.bot._placeBlockWithOptions === 'function'
+        ? this.bot._placeBlockWithOptions(below, new Vec3(0, 1, 0), { forceLook: true, swingArm: 'right' })
+        : this.bot.placeBlock(below, new Vec3(0, 1, 0));
+      await withTimeout(placePromise, 2500);
+      const placed = this.bot.blockAt(targetPos);
+      if (this.bot._client && placed?.name !== itemName) {
+        return null;
+      }
+      return placed;
+    };
+
+    for (const [dx, dy, dz] of offsets) {
+      const targetPos = base.offset(dx, dy, dz);
+      if (this._overlapsAnyEntity(targetPos)) continue;
+      const belowPos = base.offset(dx, dy - 1, dz);
       const target = this.bot.blockAt(targetPos);
       const below = this.bot.blockAt(belowPos);
-      const targetOk = target && REPLACEABLE_NAMES.has(target.name?.toLowerCase?.() ?? '');
-      const belowOk = below && !INVALID_SUPPORT_NAMES.has(below.name?.toLowerCase?.() ?? '');
-      if (targetOk && belowOk) {
+      const tName = target?.name?.toLowerCase?.() ?? '';
+      const targetOk = target && REPLACEABLE_NAMES.has(tName);
+      if (!targetOk || !this._isValidUtilitySupport(below)) continue;
+      try {
+        const placed = await tryPlaceAt(targetPos, below, false);
+        if (placed) return placed;
+      } catch {
+        if (tName && tName !== 'air' && tName !== 'cave_air' && tName !== 'void_air' && typeof this.bot.dig === 'function') {
+          try {
+            const placed = await tryPlaceAt(targetPos, below, true);
+            if (placed) return placed;
+          } catch {}
+        }
+      }
+    }
+
+    if (typeof this.bot.dig === 'function') {
+      for (const [dx, dy, dz] of offsets) {
+        const targetPos = base.offset(dx, dy, dz);
+        if (this._overlapsAnyEntity(targetPos)) continue;
+        const belowPos = base.offset(dx, dy - 1, dz);
+        const target = this.bot.blockAt(targetPos);
+        const below = this.bot.blockAt(belowPos);
+        const tName = target?.name?.toLowerCase?.() ?? '';
+        const isFoliage = Boolean(tName && (tName.endsWith('_leaves') || CLEARABLE_FOLIAGE_NAMES.has(tName)));
+        if (!isFoliage || !this._isValidUtilitySupport(below)) continue;
         try {
-          await this.bot.equip(item, 'hand');
-          await this.bot.placeBlock(below, new Vec3(0, 1, 0));
-          return this.bot.blockAt(targetPos);
+          const placed = await tryPlaceAt(targetPos, below, true);
+          if (placed) return placed;
         } catch {}
       }
     }
     return null;
+  }
+
+  async _resetAndSyncInventory2x2(forceClose = false) {
+    if (!this.bot?._client && !this.bot?._enforceCraftSync) return;
+    if (this.bot.currentWindow && typeof this.bot.closeWindow === 'function') {
+      await withTimeout(this.bot.closeWindow(this.bot.currentWindow), 1500).catch(() => {});
+    }
+    const inv = this.bot.inventory;
+    const hasStrandedGrid = Boolean(inv && [1, 2, 3, 4].some(s => inv.slots?.[s] != null));
+    const hasSelected = Boolean(inv?.selectedItem != null);
+    if (forceClose || this._needsInventoryReset || hasStrandedGrid || hasSelected) {
+      try { this.bot._client?.write?.('close_window', { windowId: 0 }); } catch {}
+      if (typeof this.bot._syncWindow === 'function' && inv) {
+        await withTimeout(this.bot._syncWindow(inv), 2000).catch(() => {});
+      }
+    }
+    this._needsInventoryReset = false;
+  }
+
+  async _safeCraft(recipe, craftsNeeded, tableBlock, itemId, signal) {
+    const isLive = Boolean(this.bot?._client || this.bot?._enforceCraftSync);
+    if (!isLive) {
+      await this.bot.craft(recipe, craftsNeeded, tableBlock ?? null);
+      return true;
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) throw new Error('Đã hủy');
+      if (!tableBlock) {
+        await this._resetAndSyncInventory2x2(attempt > 0);
+      }
+      const beforeCount = this._countItem(itemId);
+      try {
+        if (!tableBlock && craftsNeeded > 1) {
+          for (let batchIdx = 0; batchIdx < craftsNeeded; batchIdx++) {
+            if (signal?.aborted) throw new Error('Đã hủy');
+            await withTimeout(
+              this.bot.craft(recipe, 1, null),
+              6000,
+              'Craft timeout'
+            );
+            try { this.bot._client?.write?.('close_window', { windowId: 0 }); } catch {}
+            if (typeof this.bot._syncWindow === 'function' && this.bot.inventory) {
+              await withTimeout(this.bot._syncWindow(this.bot.inventory), 2000).catch(() => {});
+            }
+          }
+        } else {
+          await withTimeout(
+            this.bot.craft(recipe, craftsNeeded, tableBlock ?? null),
+            Math.max(8000, craftsNeeded * 3000),
+            'Craft timeout'
+          );
+          if (!tableBlock) {
+            try { this.bot._client?.write?.('close_window', { windowId: 0 }); } catch {}
+          }
+          if (typeof this.bot._syncWindow === 'function' && this.bot.inventory) {
+            await withTimeout(this.bot._syncWindow(this.bot.inventory), 2000).catch(() => {});
+          }
+        }
+      } catch (err) {
+        if (signal?.aborted) throw new Error('Đã hủy');
+        this._needsInventoryReset = true;
+        if (attempt === 0) continue;
+        throw err;
+      }
+      const afterCount = this._countItem(itemId);
+      if (afterCount > beforeCount) {
+        return true;
+      }
+      this._needsInventoryReset = true;
+    }
+    return false;
   }
 
   async _ensureCraftingTable(signal, tempTables = null) {
@@ -165,8 +476,11 @@ export class CraftManager {
     const need = Math.max(1, count);
     if (already >= need && depth > 0) return true;
 
-    const recipes = this.bot.recipesAll?.(itemId, null, allowTable) ?? [];
-    if (recipes.length === 0) return false;
+    const rawRecipes = this.bot.recipesAll?.(itemId, null, allowTable) ?? [];
+    if (rawRecipes.length === 0) return false;
+    const perCraftEst = rawRecipes[0]?.result?.count ?? 1;
+    const estCrafts = Math.max(1, Math.ceil((depth === 0 ? need : (need - already)) / perCraftEst));
+    const recipes = this._prioritizeRecipes(rawRecipes, estCrafts);
 
     for (const recipe of recipes) {
       if (signal?.aborted) throw new Error('Đã hủy');
@@ -215,8 +529,9 @@ export class CraftManager {
       }
 
       const readyRecipes = this.bot.recipesFor?.(itemId, null, craftsNeeded * perCraft, tableBlock ?? null) ?? [recipe];
-      const chosen = readyRecipes[0] ?? recipe;
-      await this.bot.craft(chosen, craftsNeeded, tableBlock ?? null);
+      const chosen = readyRecipes.find(r => r === recipe) ?? readyRecipes[0] ?? recipe;
+      const craftedOk = await this._safeCraft(chosen, craftsNeeded, tableBlock ?? null, itemId, signal);
+      if (!craftedOk) continue;
       this.log(`🔨 Đã chế tạo x${craftsNeeded * perCraft} (itemId=${itemId})`);
       return true;
     }
@@ -225,27 +540,33 @@ export class CraftManager {
   }
 
   async craftItem(targetText, count = 1, signal = null) {
-    const itemName = resolveCraftName(targetText, this.bot.registry, this.bot.inventory?.items?.() ?? []);
-    const itemDef = this.bot.registry?.itemsByName?.[itemName];
-    if (!itemDef) {
-      throw new Error(`Không tìm thấy vật phẩm "${targetText}" để chế tạo.`);
-    }
-    if (typeof this.bot.craft !== 'function') {
-      throw new Error('Bot chưa hỗ trợ bot.craft.');
-    }
+    return await this._enqueueCraft(async () => {
+      if (this.bot?._client || this.bot?._enforceCraftSync) {
+        this._needsInventoryReset = true;
+        await this._resetAndSyncInventory2x2(true);
+      }
+      const itemName = resolveCraftName(targetText, this.bot.registry, this.bot.inventory?.items?.() ?? []);
+      const itemDef = this.bot.registry?.itemsByName?.[itemName];
+      if (!itemDef) {
+        throw new Error(`Không tìm thấy vật phẩm "${targetText}" để chế tạo.`);
+      }
+      if (typeof this.bot.craft !== 'function') {
+        throw new Error('Bot chưa hỗ trợ bot.craft.');
+      }
 
-    const tempTables = [];
-    try {
-      const ok = await this._craftRecursive(itemDef.id, count, 0, signal, true, tempTables);
-      if (!ok) {
-        throw new Error(`Thiếu nguyên liệu để chế tạo ${count} ${itemName}.`);
+      const tempTables = [];
+      try {
+        const ok = await this._craftRecursive(itemDef.id, count, 0, signal, true, tempTables);
+        if (!ok) {
+          throw new Error(`Thiếu nguyên liệu để chế tạo ${count} ${itemName}.`);
+        }
+        return { name: itemName, count };
+      } finally {
+        if (tempTables.length > 0 && !signal?.aborted) {
+          await this._reclaimTemporaryTables(tempTables);
+        }
       }
-      return { name: itemName, count };
-    } finally {
-      if (tempTables.length > 0 && !signal?.aborted) {
-        await this._reclaimTemporaryTables(tempTables);
-      }
-    }
+    });
   }
 
   _selectFuel(items, desiredCount) {
