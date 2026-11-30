@@ -1,3 +1,11 @@
+const SPELL_FILLER_BLOCKS = new Set([
+  'dirt',
+  'cobblestone',
+  'cobbled_deepslate',
+  'netherrack',
+  'gravel',
+]);
+
 export function regionKey(pos, dimension = 'overworld', cellSize = 16) {
   const dim = String(dimension || 'overworld').trim() || 'overworld';
   if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) {
@@ -27,6 +35,7 @@ export class ActionLedger {
     this.defaultCooldownMs = Math.max(1000, Number(defaultCooldownMs) || 120_000);
     this._entries = new Map();
     this._history = [];
+    this._spellSamples = [];
   }
 
   _entryKey(domain, key, region) {
@@ -173,6 +182,89 @@ export class ActionLedger {
   clearAll() {
     this._entries.clear();
     this._history.length = 0;
+    this._spellSamples.length = 0;
+  }
+
+  /**
+   * Records a survival/autonomous decision snapshot for detecting stale 90s "spell loops".
+   */
+  recordSpellSample({
+    key = 'unknown',
+    pos = null,
+    inventoryItems = [],
+    noneGood = false,
+    now = Date.now(),
+  } = {}) {
+    const ts = Number(now) || Date.now();
+    let usefulCount = 0;
+    for (const item of inventoryItems ?? []) {
+      const name = String(item?.name ?? '').toLowerCase();
+      if (!name || SPELL_FILLER_BLOCKS.has(name)) continue;
+      usefulCount += Math.max(0, Number(item?.count ?? 1));
+    }
+    const cleanPos = pos && Number.isFinite(pos.x) && Number.isFinite(pos.z)
+      ? { x: Number(pos.x), y: Number.isFinite(pos.y) ? Number(pos.y) : 64, z: Number(pos.z) }
+      : null;
+
+    this._spellSamples.push({
+      key: String(key || 'unknown'),
+      pos: cleanPos,
+      usefulCount,
+      noneGood: Boolean(noneGood),
+      at: ts,
+    });
+    this._spellSamples = this._spellSamples.filter((s) => ts - s.at <= 90_000).slice(-60);
+    return this.checkSpellLoop(ts);
+  }
+
+  checkSpellLoop(now = Date.now()) {
+    const ts = Number(now) || Date.now();
+    const recent = this._spellSamples.filter((s) => ts - s.at <= 90_000);
+    this._spellSamples = recent;
+    if (recent.length === 0) {
+      return { loop: false, reason: null, count: 0, noneGoodCount: 0, netMoved: 0, usefulDelta: 0 };
+    }
+    const recent5 = recent.slice(-5);
+    const noneGoodCount = recent5.filter((s) => s.noneGood).length;
+    const first = recent[0];
+    const last = recent[recent.length - 1];
+    const spanMs = last.at - first.at;
+    const netMoved = first.pos && last.pos
+      ? Math.hypot(last.pos.x - first.pos.x, last.pos.y - first.pos.y, last.pos.z - first.pos.z)
+      : 0;
+    const usefulDelta = last.usefulCount - first.usefulCount;
+
+    if (noneGoodCount >= 3) {
+      return {
+        loop: true,
+        reason: 'none_good_streak',
+        count: recent.length,
+        noneGoodCount,
+        netMoved,
+        usefulDelta,
+        repeatingKey: last.key,
+      };
+    }
+    if (recent.length >= 6 && spanMs >= 45_000 && netMoved < 40 && usefulDelta <= 0) {
+      return {
+        loop: true,
+        reason: 'no_progress_spell',
+        count: recent.length,
+        noneGoodCount,
+        netMoved,
+        usefulDelta,
+        repeatingKey: last.key,
+      };
+    }
+    return {
+      loop: false,
+      reason: null,
+      count: recent.length,
+      noneGoodCount,
+      netMoved,
+      usefulDelta,
+      repeatingKey: last.key,
+    };
   }
 
   summarizeRegion(pos = null, dimension = 'overworld', now = Date.now(), limit = 5) {

@@ -235,6 +235,63 @@ export async function face(ctx, entity) {
   } catch {}
 }
 
+export function isServerShieldRaised(bot, fallback = false) {
+  const f = bot?.entity?.metadata?.[8];
+  if (typeof f === 'number') {
+    return (f & 0x03) === 0x03;
+  }
+  return Boolean(fallback);
+}
+
+export function getOffhandShieldStatus(bot) {
+  const offHand = bot?.inventory?.slots?.[OFF_HAND_SLOT];
+  if (!offHand || !isShield(itemName(offHand))) {
+    return { held: false, left: 0, max: 336, fireballsLeft: 0, criticalWear: false };
+  }
+  const max = Number(offHand.maxDurability ?? 336) || 336;
+  const used = Number(offHand.durabilityUsed ?? offHand.nbt?.value?.Damage?.value ?? offHand.components?.damage ?? 0) || 0;
+  const left = Math.max(0, max - used);
+  return {
+    held: true,
+    left,
+    max,
+    fireballsLeft: Math.floor(left / 6),
+    criticalWear: left <= 18,
+  };
+}
+
+export function findChargingShooters(bot, { maxDistance = 22 } = {}) {
+  const pos = bot?.entity?.position;
+  if (!pos) return [];
+  const BOW_MOBS = new Set(['skeleton', 'stray', 'bogged', 'parched', 'pillager']);
+  return Object.values(bot.entities ?? {})
+    .filter((e) => {
+      if (!e || !e.position || e.isValid === false) return false;
+      const dist = Math.hypot(e.position.x - pos.x, e.position.y - pos.y, e.position.z - pos.z);
+      if (dist > maxDistance) return false;
+      const n = itemName(e);
+      if (n === 'blaze') {
+        const f0 = Number(e.metadata?.[0] ?? 0);
+        const f16 = Number(e.metadata?.[16] ?? 0);
+        return (f0 & 0x01) !== 0 || (f16 & 0x01) !== 0;
+      }
+      if (n === 'ghast') {
+        const keys = bot.registry?.entitiesByName?.ghast?.metadataKeys;
+        const idx = Array.isArray(keys) ? keys.indexOf('is_charging') : -1;
+        return Boolean(e.metadata?.[idx >= 0 ? idx : 16]);
+      }
+      if (BOW_MOBS.has(n)) {
+        const f8 = e.metadata?.[8];
+        return typeof f8 === 'number' && (f8 & 0x01) !== 0;
+      }
+      return false;
+    })
+    .sort((a, b) =>
+      Math.hypot(a.position.x - pos.x, a.position.y - pos.y, a.position.z - pos.z) -
+      Math.hypot(b.position.x - pos.x, b.position.y - pos.y, b.position.z - pos.z)
+    );
+}
+
 export async function raiseShield(ctx) {
   const offHand = ctx.bot.inventory?.slots?.[OFF_HAND_SLOT];
   if (!offHand || !isShield(itemName(offHand))) {
@@ -242,8 +299,9 @@ export async function raiseShield(ctx) {
     if (!shield) return;
     try { await ctx.bot.equip(shield, 'off-hand'); } catch { return; }
   }
+  const serverUp = isServerShieldRaised(ctx.bot, ctx.shieldActive);
   try {
-    if (!ctx.shieldActive && typeof ctx.bot.activateItem === 'function') {
+    if ((!ctx.shieldActive || !serverUp) && typeof ctx.bot.activateItem === 'function') {
       ctx.bot.activateItem(true);
       ctx.shieldActive = true;
     }

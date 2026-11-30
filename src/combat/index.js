@@ -14,13 +14,16 @@ import {
   attack,
   emergencyWater,
   face,
+  findChargingShooters,
   findIncomingProjectiles,
   fleeFrom,
+  getOffhandShieldStatus,
   isArrow,
   isBow,
   isCreeperIgnited,
   isOnNarrowDropEdge,
   isSafeEscapeSpot,
+  isServerShieldRaised,
   isShield,
   itemName,
   jumpCrit,
@@ -100,6 +103,7 @@ export class CombatController {
     this.lastOwnerHealth = null;
     this.ownerHurtUntil = 0;
     this.shelterHoldPos = null;
+    this.lastShieldWearWarnAt = 0;
   }
 
   _setBusy(nextBusy) {
@@ -177,12 +181,21 @@ export class CombatController {
       await this._pickupEmergencyWater();
     }
 
+    if (this.shieldActive && !isServerShieldRaised(this.bot, this.shieldActive)) {
+      this.shieldActive = false;
+    }
     if (this.shieldActive && now >= this.creeperShieldUntil && now >= this.projectileShieldUntil) {
       this._lowerShield();
     }
     if (this._projectileSneakActive && now >= this.projectileShieldUntil) {
       this._projectileSneakActive = false;
       try { if (typeof this.bot.setControlState === 'function') this.bot.setControlState('sneak', false); } catch {}
+    }
+
+    const shieldWear = getOffhandShieldStatus(this.bot);
+    if (shieldWear.criticalWear && now - this.lastShieldWearWarnAt >= 60000) {
+      this.lastShieldWearWarnAt = now;
+      this.log(`🛡️ Khiên sắp vỡ (còn ${shieldWear.left}/${shieldWear.max} độ bền, ~${shieldWear.fireballsLeft} cầu lửa)!`);
     }
 
     const owner = state?.owner ? this._ownerEntity(state.owner) : null;
@@ -194,7 +207,8 @@ export class CombatController {
     }
 
     const nearby = this._nearbyMobs(owner);
-    const incomingProj = this._hasShield() ? findIncomingProjectiles(this.bot, { now }) : [];
+    const hasShield = this._hasShield();
+    const incomingProj = hasShield ? findIncomingProjectiles(this.bot, { now }) : [];
     const hasCloseMelee = nearby.some((m) => m.distance <= 3.5);
     const hasCloseCreeper = nearby.some((m) => m.name.toLowerCase().includes('creeper') && m.distance < 4.5);
     if (incomingProj.length > 0 && !hasCloseMelee && !hasCloseCreeper && !this.isEating?.()) {
@@ -207,6 +221,17 @@ export class CombatController {
       await this._face(incomingProj[0]);
       await this._raiseShield();
       return;
+    }
+
+    if (hasShield && !hasCloseMelee && !hasCloseCreeper && !this.isEating?.() && now - this.lastAttackAt >= 500) {
+      const charging = findChargingShooters(this.bot, { maxDistance: 18 });
+      if (charging.length > 0) {
+        this._setBusy(true);
+        this.projectileShieldUntil = now + 500;
+        await this._face(charging[0]);
+        await this._raiseShield();
+        return;
+      }
     }
 
     if (nearby.length === 0) {

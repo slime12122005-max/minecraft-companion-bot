@@ -26,6 +26,7 @@ export class DashboardServer {
     onInventoryAction = null,
     onGetNearby = null,
     onGetOptions = null,
+    onAct = null,
     getInbox = null,
     onSay = null,
     onMacro = null,
@@ -46,6 +47,7 @@ export class DashboardServer {
     this.onInventoryAction = onInventoryAction;
     this.onGetNearby = onGetNearby;
     this.onGetOptions = onGetOptions;
+    this.onAct = onAct;
     this.getInbox = getInbox;
     this.onSay = onSay;
     this.onMacro = onMacro;
@@ -457,6 +459,23 @@ export class DashboardServer {
         }
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/act') {
+        const auth = this._isAuthorizedPost(req, url);
+        if (!auth.ok) return this._sendJson(res, auth.status, { ok: false, error: auth.error });
+        try {
+          const body = await this._readJsonBody(req);
+          const key = String(body.key ?? '').trim().slice(0, 80);
+          const expectedEpoch = body.expectedEpoch ?? null;
+          if (!key) return this._sendJson(res, 400, { ok: false, error: 'key required' });
+          const result = this.onAct
+            ? await this.onAct({ key, expectedEpoch })
+            : { ok: false, status: 503, error: 'Option executor chưa sẵn sàng' };
+          return this._sendJson(res, result?.status ?? (result?.ok ? 200 : 400), result);
+        } catch (err) {
+          return this._sendJson(res, 400, { ok: false, error: err.message });
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/plan') {
         const auth = this._isAuthorizedPost(req, url);
         if (!auth.ok) return this._sendJson(res, auth.status, { ok: false, error: auth.error });
@@ -466,11 +485,12 @@ export class DashboardServer {
           const steps = body.steps;
           const onDanger = body.onDanger === 'abort_and_notify' ? 'abort_and_notify' : 'pause_and_resume';
           const wait = body.wait !== false;
+          const expectedEpoch = body.expectedEpoch ?? null;
           if (!Array.isArray(steps) || steps.length === 0) {
             return this._sendJson(res, 400, { ok: false, error: 'steps array required' });
           }
           const result = this.onPlanExecute
-            ? await this.onPlanExecute({ goal, steps, onDanger, wait })
+            ? await this.onPlanExecute({ goal, steps, onDanger, wait, expectedEpoch })
             : { ok: false, status: 503, error: 'Plan executor chưa sẵn sàng' };
           if (result?.ok === false && result?.status) {
             return this._sendJson(res, result.status, {

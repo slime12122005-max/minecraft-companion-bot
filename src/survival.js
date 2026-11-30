@@ -1,1 +1,1 @@
-export { SurvivalManager, resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isSafePickupSpot, default } from './survival/index.js';
+export { SurvivalManager, resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isWaterKeepOutCell, isSafePickupSpot, default } from './survival/index.js';

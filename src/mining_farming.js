@@ -4,7 +4,7 @@ import { Vec3 } from 'vec3';
 import { hasPickaxeTier, requiredPickTier } from './readiness.js';
 import { ensureAndEquipToolForBlock, ensureTorchAvailable, findBestToolInInventory, getToolTierRank, pickCraftableToolName } from './survival/tool_helper.js';
 import { raceTimeout } from './survival/constants.js';
-import { isSheepSheared } from './world_awareness.js';
+import { isSheepSheared, markOwnPlacedBlock } from './world_awareness.js';
 
 const RARE_ORES = ['diamond_ore', 'deepslate_diamond_ore', 'emerald_ore', 'deepslate_emerald_ore', 'ancient_debris'];
 const CROP_MATURE_AGE = {
@@ -1424,6 +1424,7 @@ export class MiningFarmingManager {
       try { await this.bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5), true); } catch {}
     }
     await this.bot.placeBlock(refBlock, faceVec);
+    markOwnPlacedBlock(this.bot, targetPos);
     return true;
   }
 

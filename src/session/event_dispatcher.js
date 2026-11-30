@@ -291,6 +291,7 @@ export function bindSessionEvents(ctx) {
   let jevSurvivalPending = false;
   let lastStuckStageHandled = 0;
   let lastStuckAlertAt = 0;
+  let lastSpellLoopAlertAt = 0;
   let lastLowFoodAlertAt = 0;
   let lastSculkAlertAt = 0;
   let sculkSneakActive = false;
@@ -407,7 +408,37 @@ export function bindSessionEvents(ctx) {
               homeDistance,
               antigravityOnline,
             }).then((decision) => {
-              if (!disposed && decision && ((decision.abortTask ?? 0) >= 0.75 || decision.action === 'escalate_antigravity' || decision.action === 'return_home')) {
+              if (disposed) return;
+              const nowTs = Date.now();
+              const spellStatus = ctx.actionLedger?.recordSpellSample?.({
+                key: decision?.action || curTaskName || 'survival',
+                pos: bot.entity?.position ?? null,
+                inventoryItems: bot.inventory?.items?.() ?? [],
+                noneGood: Boolean(decision?.noneGood),
+                now: nowTs,
+              });
+              if (spellStatus?.loop && nowTs - lastSpellLoopAlertAt >= 120_000) {
+                lastSpellLoopAlertAt = nowTs;
+                ctx.actionLedger?.record?.({
+                  domain: 'option',
+                  key: spellStatus.repeatingKey || curTaskName || 'survival',
+                  pos: bot.entity?.position ?? null,
+                  dimension: bot.game?.dimension,
+                  outcome: 'zero_delta',
+                  reason: spellStatus.reason,
+                  now: nowTs,
+                });
+                ctx.pushInbox?.({
+                  kind: 'alert',
+                  alertType: 'spell_loop',
+                  role: 'SYSTEM',
+                  severity: 'high',
+                  username: bot.username,
+                  message: `Phát hiện vòng lặp suy đoán 90s không tiến triển (${spellStatus.reason}: noneGood=${spellStatus.noneGoodCount}, dịch chuyển=${Math.round(spellStatus.netMoved)}m). Đã tạm nghỉ hướng cũ để đổi chiến lược.`,
+                  spellLoop: spellStatus,
+                });
+              }
+              if (decision && ((decision.abortTask ?? 0) >= 0.75 || decision.action === 'escalate_antigravity' || decision.action === 'return_home')) {
                 ctx.stopCurrentTask('Jev phát hiện nguy hiểm cao');
                 if (decision.action === 'return_home' && homePos) {
                   ctx.startGoHomeTask?.((m) => logFor?.('survival')?.(m));

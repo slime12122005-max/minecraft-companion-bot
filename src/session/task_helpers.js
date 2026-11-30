@@ -1,13 +1,99 @@
+import { createRequire } from 'node:module';
 import pf from 'mineflayer-pathfinder';
 const { Movements, goals } = pf;
+const req = createRequire(import.meta.url);
+const pfReq = createRequire(req.resolve('mineflayer-pathfinder/package.json'));
+const Move = pfReq('./lib/move');
 import { Vec3 } from 'vec3';
-import { resolveCandidateNames } from '../survival/index.js';
+import { isWaterKeepOutCell, resolveCandidateNames } from '../survival/index.js';
 import { foodSupply, requiredPickTier, PICK_ITEM_BY_TIER, PREP_HINT_BY_TIER } from '../readiness.js';
 import { TASK_TIERS } from '../tasks.js';
 import { isLocalHostAddress } from './lan_discovery.js';
+import { isOwnPlacedBlock, isWoodenDoorBlock } from '../world_awareness.js';
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
+const UNSAFE_BRIDGE_LANDING_RE = /(?:lava|fire|magma_block|campfire)/;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+export class CompanionMovements extends Movements {
+  constructor(bot) {
+    super(bot);
+    for (const [bName, info] of Object.entries(bot?.registry?.blocksByName ?? {})) {
+      if (info?.id != null && bName.endsWith('_door')) {
+        this.blocksCantBreak.add(info.id);
+      }
+    }
+    this.exclusionAreasStep.push((block) => {
+      if (!block?.position) return 0;
+      return isWaterKeepOutCell(this.bot, block.position.x, block.position.y, block.position.z) ? 100 : 0;
+    });
+  }
+
+  get allowParkour() {
+    const dim = String(this.bot?.game?.dimension ?? '').toLowerCase();
+    return Boolean(this._allowParkour) && !dim.includes('nether');
+  }
+
+  set allowParkour(val) {
+    this._allowParkour = Boolean(val);
+  }
+
+  getMoveForward(node, dir, neighbors) {
+    const here = this.getBlock(node, 0, 0, 0);
+    const there = this.getBlock(node, dir.x, 0, dir.z);
+
+    if (isWoodenDoorBlock(this.bot, here) || isWoodenDoorBlock(this.bot, there)) {
+      const floor = this.getBlock(node, dir.x, -1, dir.z);
+      const head = this.getBlock(node, dir.x, 1, dir.z);
+      const headPassable = Boolean(head?.safe) || isWoodenDoorBlock(this.bot, head);
+      if (!floor?.physical || (!isWoodenDoorBlock(this.bot, there) && (!there?.safe || !headPassable))) {
+        return;
+      }
+      const toPlace = [];
+      for (const blk of [here, there]) {
+        if (!isWoodenDoorBlock(this.bot, blk)) continue;
+        const props = typeof blk.getProperties === 'function' ? blk.getProperties() : (blk._properties ?? blk.properties ?? {});
+        const isOpen = props?.open === true || props?.open === 'true';
+        if (!isOpen && blk.position) {
+          toPlace.push({ x: blk.position.x, y: blk.position.y, z: blk.position.z, dx: 0, dy: 0, dz: 0, useOne: true });
+        }
+      }
+      const targetPos = there?.position ?? { x: node.x + dir.x, y: node.y, z: node.z + dir.z };
+      const cost = 1 + toPlace.length + this.exclusionStep(there);
+      if (cost > 100) return;
+      const move = new Move(targetPos.x, targetPos.y, targetPos.z, node.remainingBlocks, cost, [], toPlace);
+      if (isWoodenDoorBlock(this.bot, there)) {
+        move.doorway = { x: targetPos.x, y: targetPos.y, z: targetPos.z };
+      }
+      neighbors.push(move);
+      return;
+    }
+
+    const floorBelow = this.getBlock(node, dir.x, -1, dir.z);
+    if (floorBelow && !floorBelow.physical && !there?.liquid) {
+      let safeLanding = false;
+      for (let dy = -2; dy >= -5; dy--) {
+        const probe = this.getBlock(node, dir.x, dy, dir.z);
+        if (!probe) break;
+        const pName = String(probe.name ?? '').toLowerCase();
+        if (probe.physical || probe.liquid) {
+          safeLanding = !UNSAFE_BRIDGE_LANDING_RE.test(pName) && (!probe.liquid || pName.includes('water'));
+          break;
+        }
+      }
+      if (!safeLanding) return;
+    }
+
+    super.getMoveForward(node, dir, neighbors);
+  }
+
+  safeToBreak(block) {
+    if (block?.position && isOwnPlacedBlock(this.bot, block.position)) {
+      return true;
+    }
+    return super.safeToBreak(block);
+  }
+}
 
 export function formatError(err) {
   if (!err) return 'Lỗi không xác định';
@@ -26,7 +112,7 @@ export function getEffectivePingMs(bot, config = null) {
 }
 
 export function configureMovements(bot, config = null) {
-  const defaultMove = new Movements(bot);
+  const defaultMove = new CompanionMovements(bot);
   const pingMs = getEffectivePingMs(bot, config);
   defaultMove.allowParkour = false;
   defaultMove.canOpenDoors = true;

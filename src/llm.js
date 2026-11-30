@@ -587,12 +587,4 @@ export class JevClient {
 
 export { JevClient as LLMClient };
 
-export function plannerPrompt(state, questions) {
-  return {
-    model: 'jev-latest',
-    state: JSON.stringify(state),
-    questions,
-  };
-}
-
 export default JevClient;

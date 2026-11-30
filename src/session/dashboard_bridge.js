@@ -218,8 +218,131 @@ export function createDashboardBridge(ctx) {
       connected: Boolean(state.connected || bot?.entity),
       position: pos,
       dimension: bot?.game?.dimension ?? null,
+      epoch: state.worldEpoch ?? 1,
       options: buildExecutableOptions(ctx),
       actionLedger: ctx.actionLedger?.summarizeRegion?.(posRaw, bot?.game?.dimension) ?? null,
+    };
+  }
+
+  async function onAct({ key, expectedEpoch = null } = {}) {
+    state.lastApiActionAt = Date.now();
+    const curEpoch = state.worldEpoch ?? 1;
+    if (expectedEpoch != null && Number(expectedEpoch) !== curEpoch) {
+      return {
+        ok: false,
+        status: 409,
+        reason: 'STALE_EPOCH',
+        error: `Trạng thái thế giới đã đổi trước khi thực thi option (expectedEpoch=${expectedEpoch}, currentEpoch=${curEpoch})`,
+        expectedEpoch: Number(expectedEpoch),
+        currentEpoch: curEpoch,
+      };
+    }
+
+    const cleanKey = String(key ?? '').trim();
+    if (!cleanKey) {
+      return { ok: false, status: 400, error: 'key required' };
+    }
+
+    const available = buildExecutableOptions(ctx, { maxOptions: 16 });
+    const option = available.find((o) => o.key === cleanKey);
+    if (!option) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Option "${cleanKey}" hiện không khả dụng hoặc đang tạm nghỉ`,
+        availableKeys: available.map((o) => o.key),
+      };
+    }
+
+    const snapshotCounts = () => {
+      const map = new Map();
+      for (const item of bot?.inventory?.items?.() ?? []) {
+        const name = String(item?.name ?? '').toLowerCase();
+        if (!name) continue;
+        map.set(name, (map.get(name) || 0) + Math.max(0, Number(item?.count ?? 1)));
+      }
+      return map;
+    };
+
+    const beforeCounts = snapshotCounts();
+    const startPos = bot?.entity?.position
+      ? { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z }
+      : null;
+    const notes = [];
+    let execRes = null;
+
+    if (option.macro) {
+      execRes = await onMacro({ macro: option.macro, wait: true });
+    } else if (option.smelt) {
+      execRes = typeof onSmelt === 'function'
+        ? await onSmelt(option.smelt)
+        : { ok: false, status: 503, error: 'Smelt handler chưa sẵn sàng' };
+    } else if (option.command) {
+      const parsed = ctx.router?.parseChain?.(option.command) ?? ctx.router?.parse?.(option.command);
+      if (!parsed || parsed.type === 'unknown') {
+        return { ok: false, status: 400, error: `Không phân tích được lệnh của option "${cleanKey}": ${option.command}` };
+      }
+      if (!ctx.dispatchParsedCommand) {
+        return { ok: false, status: 503, error: 'Command dispatcher chưa sẵn sàng' };
+      }
+      ctx.stopCurrentTask?.(`Option ${option.key}`);
+      const run = tasks.run(
+        { name: `act_${option.key}`, reason: option.description || option.key },
+        async (signal) => {
+          const out = await ctx.dispatchParsedCommand(
+            parsed,
+            config.owner,
+            (t) => { if (t) notes.push(String(t)); },
+            signal,
+            { userMessage: option.command, fromApi: true, ignoreFood: true, suppressStart: true }
+          );
+          if (signal.aborted) return { ok: false, error: 'Tác vụ bị ngắt giữa chừng' };
+          return (out && typeof out === 'object' && 'ok' in out) ? out : { ok: true };
+        },
+        { onAbort: () => bot.pathfinder?.setGoal?.(null) }
+      );
+      if (!run) {
+        return { ok: false, status: 409, error: 'Không thể khởi chạy option vì tác vụ hiện tại đang bận' };
+      }
+      execRes = await run.promise;
+    } else {
+      return { ok: false, status: 400, error: `Option "${cleanKey}" thiếu hành động thực thi` };
+    }
+
+    const afterItems = bot?.inventory?.items?.() ?? [];
+    const afterCounts = snapshotCounts();
+    const deltaInventory = {};
+    for (const itemName of new Set([...beforeCounts.keys(), ...afterCounts.keys()])) {
+      const delta = (afterCounts.get(itemName) || 0) - (beforeCounts.get(itemName) || 0);
+      if (delta !== 0) deltaInventory[itemName] = delta;
+    }
+    const hasPositiveDelta = Object.values(deltaInventory).some((d) => d > 0);
+    const ok = Boolean(execRes?.ok ?? hasPositiveDelta);
+
+    ctx.actionLedger?.record?.({
+      domain: 'option',
+      key: option.key,
+      pos: bot?.entity?.position ?? startPos,
+      dimension: bot?.game?.dimension,
+      outcome: ok ? 'progress' : 'zero_delta',
+      reason: ok ? 'act_ok' : (execRes?.error || 'act_no_progress'),
+    });
+    ctx.actionLedger?.recordSpellSample?.({
+      key: option.key,
+      pos: bot?.entity?.position ?? startPos,
+      inventoryItems: afterItems,
+      noneGood: false,
+    });
+
+    return {
+      ok,
+      status: ok ? 200 : (execRes?.status ?? 422),
+      key: option.key,
+      option,
+      epoch: state.worldEpoch ?? 1,
+      deltaInventory,
+      notes,
+      result: execRes,
     };
   }
 
@@ -991,6 +1114,7 @@ export function createDashboardBridge(ctx) {
   return {
     getDashboardState,
     getOptions,
+    onAct,
     onCommand,
     onControl,
     onInventoryAction,

@@ -106,20 +106,17 @@ test('giveToOwner tosses across multiple stacks toward owner', async () => {
   assert.deepEqual(tossed, [{ type: 297, count: 6 }, { type: 297, count: 4 }]);
 });
 
-test('checkAutoReturn returns home at night when idle', async () => {
-  let returned = false;
+test('checkAutoReturnCondition triggers return home at night when idle', async () => {
   const bot = {
     time: { timeOfDay: 14000 },
     inventory: { emptySlotCount: () => 10 },
   };
   const home = {
     get: () => ({ x: 0, y: 64, z: 0 }),
-    returnHome: async () => { returned = true; return true; },
   };
   const survival = new SurvivalManager(bot, { home: { autoReturn: true } }, { home });
-  const res = await survival.checkAutoReturn({ busy: false });
-  assert.equal(returned, true);
-  assert.equal(res?.triggered, true);
+  const res = survival.checkAutoReturnCondition({ busy: false });
+  assert.equal(res?.reason, 'trời đã tối');
 });
 
 test('waypoints save and load from Memory', () => {

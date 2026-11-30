@@ -1,5 +1,6 @@
 import { FOOD_POINTS, bestPickTier, foodSupply, hasPickaxeTier } from './readiness.js';
 import { getOwnedWolves, isEntityAngryWolf, isEntityTamedWolf, isSheepSheared } from './world_awareness.js';
+import { BREED_FOODS } from './coop_mechanics.js';
 
 const RAW_COOKABLES = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'salmon', 'cod', 'potato'];
 const FURNACE_NAMES = ['furnace', 'smoker', 'blast_furnace'];
@@ -8,6 +9,36 @@ const LOG_NAMES = [
   'jungle_log', 'mangrove_log', 'cherry_log', 'pale_oak_log',
   'crimson_stem', 'warped_stem',
 ];
+
+const ENCHANTABLE_GEAR_RE = /^((iron|diamond|netherite)_(sword|pickaxe|axe|shovel|helmet|chestplate|leggings|boots)|bow)$/;
+
+function isItemUnenchanted(item) {
+  if (!item?.name || !ENCHANTABLE_GEAR_RE.test(String(item.name).toLowerCase())) return false;
+  if (Array.isArray(item.enchants) && item.enchants.length > 0) return false;
+  if (item.componentMap instanceof Map && item.componentMap.has('enchantments')) return false;
+  return true;
+}
+
+function isPlanTargetSatisfied(ctx, items, matchNames = [], invPredicate = null) {
+  const rawTargets = ctx?.state?.activePlan?.targets;
+  if (!rawTargets) return false;
+  const entries = rawTargets instanceof Map
+    ? [...rawTargets.entries()]
+    : Array.isArray(rawTargets)
+      ? rawTargets.map((t) => [t?.name ?? t?.item ?? '', t?.count ?? t?.target ?? 1])
+      : typeof rawTargets === 'object'
+        ? Object.entries(rawTargets)
+        : [];
+  const nameSet = new Set(matchNames.map((n) => String(n).toLowerCase()));
+  for (const [rawKey, rawNeed] of entries) {
+    const key = String(rawKey ?? '').toLowerCase().trim();
+    const need = Math.max(1, Number(rawNeed) || 1);
+    if (!key || !nameSet.has(key)) continue;
+    const have = countBy(items, invPredicate || ((n) => n === key || nameSet.has(n)));
+    if (have >= need) return true;
+  }
+  return false;
+}
 
 function countBy(items = [], pred) {
   let sum = 0;
@@ -156,7 +187,8 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
     });
   }
 
-  const nearIronDist = findNearestBlockDistance(bot, ['iron_ore', 'deepslate_iron_ore'], 24);
+  const ironSatisfied = isPlanTargetSatisfied(ctx, items, ['iron_ore', 'raw_iron', 'iron_ingot']);
+  const nearIronDist = !ironSatisfied ? findNearestBlockDistance(bot, ['iron_ore', 'deepslate_iron_ore'], 24) : null;
   if (nearIronDist != null && hasPickaxeTier(allOwned, 'stone')) {
     options.push({
       key: 'gather_iron',
@@ -168,7 +200,8 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
     });
   }
 
-  const nearCoalDist = findNearestBlockDistance(bot, ['coal_ore', 'deepslate_coal_ore'], 24);
+  const coalSatisfied = isPlanTargetSatisfied(ctx, items, ['coal', 'coal_ore']);
+  const nearCoalDist = !coalSatisfied ? findNearestBlockDistance(bot, ['coal_ore', 'deepslate_coal_ore'], 24) : null;
   if (nearCoalDist != null && hasPickaxeTier(allOwned, 'wood')) {
     options.push({
       key: 'gather_coal',
@@ -180,7 +213,8 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
     });
   }
 
-  if (nearStoneDist != null && hasPickaxeTier(allOwned, 'wood')) {
+  const stoneSatisfied = isPlanTargetSatisfied(ctx, items, ['stone', 'cobblestone', 'cobbled_deepslate'], (n) => n === 'cobblestone' || n === 'cobbled_deepslate');
+  if (nearStoneDist != null && !stoneSatisfied && hasPickaxeTier(allOwned, 'wood')) {
     options.push({
       key: 'gather_stone',
       category: 'gather',
@@ -191,7 +225,8 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
     });
   }
 
-  if (nearLogDist != null) {
+  const woodSatisfied = isPlanTargetSatisfied(ctx, items, ['log', 'wood', ...LOG_NAMES], (n) => LOG_NAMES.includes(n));
+  if (nearLogDist != null && !woodSatisfied) {
     options.push({
       key: 'gather_wood',
       category: 'gather',
@@ -233,6 +268,49 @@ export function buildExecutableOptions(ctx = {}, { maxOptions = 8, now = Date.no
       description: `Đang có ${boneCount} xương và sói hoang gần đây.`,
       cost: '~8s',
       gain: 'thêm sói hộ tống chiến đấu',
+    });
+  }
+
+  if (inOverworld) {
+    const countsBySpecies = new Map();
+    for (const e of Object.values(bot.entities ?? {})) {
+      const sp = String(e?.name ?? '').toLowerCase();
+      if (!BREED_FOODS[sp] || !e?.position || e.isBaby) continue;
+      if (Math.hypot(e.position.x - pos.x, e.position.y - pos.y, e.position.z - pos.z) > 24) continue;
+      countsBySpecies.set(sp, (countsBySpecies.get(sp) || 0) + 1);
+    }
+    const breedableSpecies = [...countsBySpecies.entries()].find(([sp, cnt]) => {
+      if (cnt < 2) return false;
+      const foods = BREED_FOODS[sp] ?? [];
+      return countBy(items, (n) => foods.includes(n)) >= 2;
+    });
+    if (breedableSpecies) {
+      options.push({
+        key: 'breed_animals',
+        category: 'coop',
+        command: 'nhân giống',
+        description: `Có >= 2 ${breedableSpecies[0]} gần đây và đủ thức ăn nhân giống.`,
+        cost: '~10s',
+        gain: 'nhân đàn gia súc và nhận XP',
+      });
+    }
+  }
+
+  const xpLevel = Math.floor(Number(bot.experience?.level ?? 0));
+  const lapisCount = countBy(items, (n) => n === 'lapis_lazuli');
+  const slotsItems = Array.isArray(bot.inventory?.slots) ? bot.inventory.slots.filter(Boolean) : [];
+  const hasUnenchantedGear = [...allOwned, ...slotsItems].some((it) => isItemUnenchanted(it));
+  const nearEnchantTableDist = (xpLevel >= 5 && lapisCount >= 1 && hasUnenchantedGear)
+    ? findNearestBlockDistance(bot, ['enchanting_table'], 16)
+    : null;
+  if (nearEnchantTableDist != null) {
+    options.push({
+      key: 'enchant_gear',
+      category: 'upgrade',
+      command: 'phù phép',
+      description: `Đủ ${xpLevel} XP, ${lapisCount} lapis và có bàn phù phép cách ${nearEnchantTableDist}m.`,
+      cost: '~8s',
+      gain: 'cường hóa vũ khí/giáp/cúp',
     });
   }
 

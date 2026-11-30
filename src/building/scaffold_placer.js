@@ -11,6 +11,8 @@ import {
   vector,
 } from './blueprint_loader.js';
 
+import { markOwnPlacedBlock } from '../world_awareness.js';
+
 const SCAFFOLD_ITEMS = ['dirt', 'cobblestone', 'cobbled_deepslate', 'netherrack', 'oak_planks'];
 
 export function findSupport(bot, target) {
@@ -58,6 +60,7 @@ export async function placeTemporaryScaffold(builder, target, placedScaffolds, s
     await builder._moveWithinReach(sPos, signal);
     await builder.bot.equip(item, 'hand');
     await builder.bot.placeBlock(supportBlock, vector(0, 1, 0));
+    markOwnPlacedBlock(builder.bot, sPos);
     placedScaffolds.push(sPos);
   }
   return builder._findSupport(target) != null;

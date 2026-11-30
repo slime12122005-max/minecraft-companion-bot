@@ -596,3 +596,56 @@ export async function setWolvesSitting(bot, sit = true, { maxDistance = 16 } = {
   }
   return toggled;
 }
+
+const DEFAULT_OWN_BLOCK_TTL_MS = 30 * 60000;
+
+export function markOwnPlacedBlock(bot, pos, ttlMs = DEFAULT_OWN_BLOCK_TTL_MS, now = Date.now()) {
+  if (!bot || !pos) return false;
+  const map = (bot._ownPlacedBlocks ??= new Map());
+  const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+  map.set(key, now + Math.max(1000, Number(ttlMs) || DEFAULT_OWN_BLOCK_TTL_MS));
+  if (map.size > 256) {
+    for (const [k, exp] of map.entries()) {
+      if (exp <= now || map.size > 256) map.delete(k);
+      if (map.size <= 200) break;
+    }
+  }
+  return true;
+}
+
+export function isOwnPlacedBlock(bot, pos, now = Date.now()) {
+  const map = bot?._ownPlacedBlocks;
+  if (!map || !pos) return false;
+  const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+  const exp = map.get(key);
+  if (exp == null) return false;
+  if (exp <= now) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function isWalledInByOwnBlocks(bot, now = Date.now()) {
+  const pos = bot?.entity?.position;
+  if (!pos || typeof bot?.blockAt !== 'function') return { walled: false, ownCount: 0, totalSolid: 0 };
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  let ownCount = 0;
+  let totalSolid = 0;
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const feetBlocked = bot.blockAt(new Vec3(bx + dx, by, bz + dz))?.boundingBox === 'block';
+    const headBlocked = bot.blockAt(new Vec3(bx + dx, by + 1, bz + dz))?.boundingBox === 'block';
+    if (feetBlocked || headBlocked) {
+      totalSolid += 1;
+      if (
+        (feetBlocked && isOwnPlacedBlock(bot, { x: bx + dx, y: by, z: bz + dz }, now)) ||
+        (headBlocked && isOwnPlacedBlock(bot, { x: bx + dx, y: by + 1, z: bz + dz }, now))
+      ) {
+        ownCount += 1;
+      }
+    }
+  }
+  return { walled: totalSolid === 4 && ownCount > 0, ownCount, totalSolid };
+}

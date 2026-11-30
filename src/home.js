@@ -52,8 +52,6 @@ const BUILDING_BLOCK_NAMES = new Set([
   'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks',
 ]);
 
-export const STORAGE_CATEGORIES = Object.freeze(['minerals', 'wood_build', 'gear', 'food', 'misc']);
-
 export function classifyItemCategory(itemName) {
   const n = String(itemName ?? '').toLowerCase();
   if (!n) return 'misc';
@@ -268,38 +266,6 @@ export class HomeManager {
       return { x: Math.floor(cfg.x), y: Math.floor(cfg.y), z: Math.floor(cfg.z) };
     }
     return null;
-  }
-
-  assignCategoryChest(category, position) {
-    if (!position) return null;
-    const cat = STORAGE_CATEGORIES.includes(category) ? category : 'misc';
-    const chest = {
-      x: Math.floor(position.x),
-      y: Math.floor(position.y),
-      z: Math.floor(position.z),
-    };
-    const map = { ...(this.memory?.get('categoryChests', {}) ?? {}) };
-    map[cat] = chest;
-    this.memory?.set('categoryChests', map);
-    this.memory?.upsertPoi?.({
-      category: 'chest',
-      label: chestKey(chest),
-      dimension: String(this.bot?.game?.dimension ?? 'overworld'),
-      x: chest.x,
-      y: chest.y,
-      z: chest.z,
-      metadata: { storageCategory: cat },
-    });
-    return chest;
-  }
-
-  getCategoryChest(category) {
-    const map = this.memory?.get('categoryChests', {}) ?? {};
-    return map[category] ?? null;
-  }
-
-  listCategoryChests() {
-    return { ...(this.memory?.get('categoryChests', {}) ?? {}) };
   }
 
   isInventoryNearFull(threshold = 0.80) {
@@ -779,65 +745,6 @@ export class HomeManager {
       this.log(`🎒 Đã tự lấy đồ dự phòng từ rương: ${withdrawn.join(', ')}`);
     }
     return { withdrawn };
-  }
-
-  async storeSurplusSorted({ openChestForPos = null } = {}) {
-    const surplus = this._collectSurplusItems();
-    const groups = new Map();
-    for (const entry of surplus) {
-      const cat = classifyItemCategory(entry.item.name);
-      if (!groups.has(cat)) groups.set(cat, []);
-      groups.get(cat).push(entry);
-    }
-
-    const byCategory = {};
-    let totalStored = 0;
-
-    for (const [category, entries] of groups.entries()) {
-      const pos = this.getCategoryChest(category) ?? this.getStorageChest();
-      if (!pos) continue;
-
-      let chestWindow = null;
-      let openedHere = false;
-      try {
-        if (openChestForPos) {
-          chestWindow = await openChestForPos(pos, category);
-          openedHere = true;
-        } else {
-          if (
-            this.bot.pathfinder?.goto &&
-            this.bot.entity?.position &&
-            this.bot.entity.position.distanceTo(pos) > 4
-          ) {
-            await this.bot.pathfinder.goto(new goals.GoalGetToBlock(pos.x, pos.y, pos.z));
-          }
-          const block = this.bot.blockAt?.(new Vec3(pos.x, pos.y, pos.z));
-          if (!block || typeof this.bot.openChest !== 'function') continue;
-          chestWindow = await this.bot.openChest(block);
-          openedHere = true;
-        }
-        if (!chestWindow) continue;
-
-        let catStored = 0;
-        for (const { item, countToDeposit } of entries) {
-          try {
-            await chestWindow.deposit(item.type, item.metadata ?? null, countToDeposit);
-            catStored += countToDeposit;
-            totalStored += countToDeposit;
-          } catch (err) {
-            this.log(`Không thể cất ${item.name}: ${err.message}`);
-          }
-        }
-        if (catStored > 0) byCategory[category] = (byCategory[category] ?? 0) + catStored;
-        this._indexChestWindow(pos, chestWindow);
-      } finally {
-        if (openedHere && typeof chestWindow?.close === 'function') {
-          try { chestWindow.close(); } catch {}
-        }
-      }
-    }
-
-    return { stored: totalStored, byCategory };
   }
 
   async stashAllForSwitch({ maxDistance = 8 } = {}) {

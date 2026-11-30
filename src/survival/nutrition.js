@@ -21,11 +21,13 @@ export async function emergencyHeal(ctx) {
   const items = ctx.bot.inventory?.items?.() ?? [];
   let item = null;
   if (burning) {
-    item = items.find(i => isBeneficialPotion(i, { fireOnly: true }))
+    item = items.find(i => i?.name === 'splash_potion' && isBeneficialPotion(i, { fireOnly: true }))
+      ?? items.find(i => isBeneficialPotion(i, { fireOnly: true }))
       ?? (health <= 12 ? items.find(i => i?.name === 'golden_apple' || i?.name === 'enchanted_golden_apple') : null);
   }
   if (!item && health <= 8) {
-    item = items.find(i => isBeneficialPotion(i))
+    item = items.find(i => i?.name === 'splash_potion' && isBeneficialPotion(i))
+      ?? items.find(i => isBeneficialPotion(i))
       ?? items.find(i => i?.name === 'golden_apple')
       ?? items.find(i => i?.name === 'enchanted_golden_apple');
   }
@@ -38,7 +40,14 @@ export async function emergencyHeal(ctx) {
       try { ctx.bot.stopDigging?.(); } catch {}
     }
     await ctx.bot.equip(item, 'hand');
-    await ctx.bot.consume();
+    if (item.name === 'splash_potion' && typeof ctx.bot.activateItem === 'function') {
+      if (typeof ctx.bot.look === 'function') {
+        await ctx.bot.look(ctx.bot.entity?.yaw ?? 0, -Math.PI / 2, true);
+      }
+      ctx.bot.activateItem(false);
+    } else {
+      await ctx.bot.consume();
+    }
     ctx.log(`💊 Đã dùng hồi phục khẩn cấp: ${item.name}`);
     return true;
   } catch (err) {

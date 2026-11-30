@@ -50,6 +50,13 @@ export function getDurabilityRatio(item) {
 
 function hasArrowOrInfinity(items, bow) {
   try {
+    const mapEnch = typeof bow?.componentMap?.get === 'function' ? bow.componentMap.get('enchantments') : null;
+    if (mapEnch) {
+      const list = Array.isArray(mapEnch.data?.enchantments) ? mapEnch.data.enchantments : (Array.isArray(mapEnch.enchantments) ? mapEnch.enchantments : []);
+      for (const e of list) {
+        if (String(e?.id ?? e?.name ?? '').toLowerCase().includes('infinity')) return true;
+      }
+    }
     const raw = JSON.stringify(bow?.components ?? bow?.nbt ?? '', (_, v) => (typeof v === 'bigint' ? v.toString() : v)).toLowerCase();
     if (raw.includes('infinity')) return true;
   } catch {}
@@ -129,6 +136,44 @@ export function getEnchantmentBonus(item) {
   if (compEnchants && typeof compEnchants === 'object' && !Array.isArray(compEnchants)) {
     for (const [k, v] of Object.entries(compEnchants)) {
       entries.push({ name: String(k).toLowerCase().replace(/^minecraft:/, ''), lvl: Number(v) || 1 });
+    }
+  }
+
+  // Support 1.20.5+ / 1.21+ componentMap ('enchantments' / 'stored_enchantments') and array components
+  const pushComponentList = (rawList) => {
+    if (!Array.isArray(rawList)) return;
+    for (const e of rawList) {
+      if (!e) continue;
+      const lvl = Number(e.level ?? e.lvl ?? 1) || 1;
+      if (typeof e.name === 'string') {
+        entries.push({ name: e.name.toLowerCase().replace(/^minecraft:/, ''), lvl });
+      } else if (e.id != null) {
+        const mapped = typeof e.id === 'string'
+          ? e.id.toLowerCase().replace(/^minecraft:/, '')
+          : (item.registry?.enchantments?.[e.id]?.name ?? `ench_${e.id}`);
+        entries.push({ name: String(mapped).toLowerCase(), lvl });
+      }
+    }
+  };
+  if (typeof item.componentMap?.get === 'function') {
+    for (const key of ['enchantments', 'stored_enchantments']) {
+      const comp = item.componentMap.get(key);
+      if (comp) {
+        pushComponentList(comp.data?.enchantments ?? comp.enchantments ?? (Array.isArray(comp) ? comp : null));
+        const levels = comp.data?.levels ?? comp.levels;
+        if (levels && typeof levels === 'object' && !Array.isArray(levels)) {
+          for (const [k, v] of Object.entries(levels)) {
+            entries.push({ name: String(k).toLowerCase().replace(/^minecraft:/, ''), lvl: Number(v) || 1 });
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(item.components)) {
+    for (const c of item.components) {
+      if (c && (c.type === 'enchantments' || c.type === 'stored_enchantments')) {
+        pushComponentList(c.data?.enchantments ?? c.enchantments);
+      }
     }
   }
 

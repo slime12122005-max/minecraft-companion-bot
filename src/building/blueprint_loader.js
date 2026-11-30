@@ -5,6 +5,14 @@ import { Vec3 } from 'vec3';
 export const vector = (x, y, z) => new Vec3(x, y, z);
 
 export const AIR_NAMES = new Set(['air', 'cave_air', 'void_air']);
+
+export function isSecondaryMultiBlockPart(name, properties = {}) {
+  const n = String(name ?? '').toLowerCase();
+  if (!n) return false;
+  if (n.endsWith('_door') && String(properties?.half ?? '').toLowerCase() === 'upper') return true;
+  if (n.endsWith('_bed') && String(properties?.part ?? '').toLowerCase() === 'head') return true;
+  return false;
+}
 export const ROTATIONS = new Set([0, 90, 180, 270]);
 const FACING = { north: 0, east: 1, south: 2, west: 3 };
 const NAME_FACING = Object.fromEntries(Object.entries(FACING).map(([k, v]) => [v, k]));
@@ -102,12 +110,14 @@ function parseJsonBlueprint(rawText, volumeLimit) {
   for (const b of doc.blocks) {
     const name = String(b?.name ?? 'air');
     if (AIR_NAMES.has(name)) continue;
+    const properties = b?.properties && typeof b.properties === 'object' ? { ...b.properties } : {};
+    if (isSecondaryMultiBlockPart(name, properties)) continue;
     blocks.push({
       x: Number(b.x),
       y: Number(b.y),
       z: Number(b.z),
       name,
-      properties: b?.properties && typeof b.properties === 'object' ? { ...b.properties } : {},
+      properties,
     });
     materials[name] = (materials[name] ?? 0) + 1;
   }
@@ -160,7 +170,9 @@ export async function loadBlueprint(file, { bot, config = {} } = {}) {
         const block = schematic.getBlock?.(vector(x, y, z)) ?? schematic.getBlockAt?.(x, y, z);
         const name = blockName(block);
         if (AIR_NAMES.has(name)) continue;
-        blocks.push({ x, y, z, name, properties: block?.getProperties?.() ?? block?.properties ?? {} });
+        const properties = block?.getProperties?.() ?? block?.properties ?? {};
+        if (isSecondaryMultiBlockPart(name, properties)) continue;
+        blocks.push({ x, y, z, name, properties });
         materials[name] = (materials[name] ?? 0) + 1;
       }
     }

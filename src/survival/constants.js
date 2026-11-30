@@ -324,12 +324,64 @@ export function safeSerialize(obj) {
   }
 }
 
-export function isBeneficialPotion(item, { fireOnly = false } = {}) {
+const BENEFICIAL_POTION_ID_MAP = {
+  11: 'fire_resistance',
+  12: 'fire_resistance',
+  21: 'healing',
+  22: 'healing',
+  25: 'regeneration',
+  26: 'regeneration',
+  27: 'regeneration',
+  37: 'turtle_master',
+  38: 'turtle_master',
+  39: 'turtle_master',
+};
+
+const BENEFICIAL_EFFECT_RE = /(fire_resistance|healing|regeneration|turtle_master)/;
+
+export function extractPotionEffectInfo(item) {
   const name = item?.name?.toLowerCase() ?? '';
-  if (name !== 'potion') return false;
-  const meta = safeSerialize(item.components ?? item.nbt);
-  if (fireOnly) return meta.includes('fire_resistance');
-  return /(healing|regeneration|fire_resistance|turtle_master)/.test(meta);
+  if (name !== 'potion' && name !== 'splash_potion') return null;
+  const kind = name === 'splash_potion' ? 'splash' : 'drink';
+
+  const readPotionRaw = () => {
+    const mapEntry = typeof item.componentMap?.get === 'function' ? item.componentMap.get('potion_contents') : null;
+    if (mapEntry) return mapEntry.data?.potionId ?? mapEntry.data?.potion ?? mapEntry.potionId ?? mapEntry.potion ?? null;
+    if (Array.isArray(item.components)) {
+      const comp = item.components.find((c) => c?.type === 'potion_contents');
+      if (comp) return comp.data?.potionId ?? comp.data?.potion ?? comp.potionId ?? comp.potion ?? null;
+    }
+    if (item.components?.potion_contents) {
+      const pc = item.components.potion_contents;
+      return pc.potionId ?? pc.potion ?? pc.data?.potionId ?? pc.data?.potion ?? null;
+    }
+    return item.nbt?.value?.Potion?.value ?? null;
+  };
+
+  const rawId = readPotionRaw();
+  let effect = null;
+  if (typeof rawId === 'number' || (typeof rawId === 'string' && /^\d+$/.test(rawId))) {
+    effect = BENEFICIAL_POTION_ID_MAP[Number(rawId)] ?? null;
+  } else if (typeof rawId === 'string') {
+    const clean = rawId.toLowerCase().replace(/^minecraft:/, '').replace(/^(long|strong)_/, '');
+    const m = clean.match(BENEFICIAL_EFFECT_RE);
+    if (m) effect = m[1];
+  }
+
+  if (!effect) {
+    const meta = safeSerialize(item.components ?? item.nbt);
+    const m = meta.match(BENEFICIAL_EFFECT_RE);
+    if (m) effect = m[1];
+  }
+
+  return effect ? { kind, effect } : null;
+}
+
+export function isBeneficialPotion(item, { fireOnly = false } = {}) {
+  const info = extractPotionEffectInfo(item);
+  if (!info) return false;
+  if (fireOnly) return info.effect === 'fire_resistance';
+  return true;
 }
 
 export function resolveCandidateNames(targetText) {

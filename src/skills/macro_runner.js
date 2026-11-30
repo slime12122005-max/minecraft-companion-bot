@@ -5,13 +5,6 @@ import { foodSupply } from '../readiness.js';
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
 
-export const MACRO_NAMES = Object.freeze([
-  'prepare_caving_kit',
-  'deposit_mining_loot',
-  'bootstrap_stone_tools',
-  'secure_food_supply',
-]);
-
 export const BUILTIN_MACROS = Object.freeze({
   prepare_caving_kit: {
     description: 'Chuẩn bị bộ đồ đi hang: đảm bảo que, đuốc, cúp đủ cấp, thức ăn và mặc trang bị tốt nhất',

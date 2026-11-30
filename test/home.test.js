@@ -150,55 +150,20 @@ test('HomeManager indexes chest contents and takeFromChest withdraws matching it
   assert.equal(home.findInChests('sắt')[0].count, 10);
 });
 
-test('classifyItemCategory, assignCategoryChest, isInventoryNearFull, and storeSurplusSorted route items to category chests', async () => {
+test('classifyItemCategory and isInventoryNearFull inspect bag fullness and item categories', () => {
   assert.equal(classifyItemCategory('iron_ingot'), 'minerals');
   assert.equal(classifyItemCategory('oak_planks'), 'wood_build');
   assert.equal(classifyItemCategory('bread'), 'food');
   assert.equal(classifyItemCategory('iron_pickaxe'), 'gear');
   assert.equal(classifyItemCategory('ender_pearl'), 'misc');
 
-  const memory = new Memory({ autoSaveMs: 0 });
-  const depositsByPos = new Map();
-  const invItems = [
-    { name: 'iron_ingot', type: 265, count: 12 },
-    { name: 'oak_log', type: 17, count: 16 },
-    { name: 'bread', type: 297, count: 24 },
-  ];
-
   const bot = {
-    entity: { position: pos(0, 64, 0) },
-    game: { dimension: 'overworld' },
     inventory: {
-      items: () => invItems,
+      items: () => [],
       emptySlotCount: () => 5, // (36-5)/36 = 0.861 >= 0.80
     },
-    blockAt: (p) => ({ name: 'chest', position: p }),
-    openChest: async (block) => {
-      const k = `${block.position.x},${block.position.y},${block.position.z}`;
-      if (!depositsByPos.has(k)) depositsByPos.set(k, []);
-      return {
-        containerItems: () => depositsByPos.get(k),
-        deposit: async (type, _meta, count) => {
-          const item = invItems.find(i => i.type === type);
-          depositsByPos.get(k).push({ name: item.name, type, count });
-        },
-        close: () => {},
-      };
-    },
   };
-
-  const home = new HomeManager(bot, { inventory: { keepFood: 16, blockStacks: 0 } }, { memory, log: () => {} });
+  const home = new HomeManager(bot, { inventory: { keepFood: 16, blockStacks: 0 } }, { log: () => {} });
   assert.equal(home.isInventoryNearFull(0.80), true);
-
-  home.assignCategoryChest('minerals', pos(2, 64, 0));
-  home.assignCategoryChest('wood_build', pos(3, 64, 0));
-  home.assignCategoryChest('food', pos(4, 64, 0));
-
-  const res = await home.storeSurplusSorted();
-  assert.equal(res.stored, 36); // 12 iron + 16 oak_log + (24-16)=8 bread
-  assert.deepEqual(res.byCategory, { minerals: 12, wood_build: 16, food: 8 });
-  assert.equal(depositsByPos.get('2,64,0')[0].name, 'iron_ingot');
-  assert.equal(depositsByPos.get('3,64,0')[0].name, 'oak_log');
-  assert.equal(depositsByPos.get('4,64,0')[0].name, 'bread');
-  assert.equal(memory.listChestIndexTotals().iron_ingot, 12);
+  assert.equal(home.isInventoryNearFull(0.95), false);
 });

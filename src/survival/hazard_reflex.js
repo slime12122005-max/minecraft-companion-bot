@@ -2,6 +2,7 @@ import pf from 'mineflayer-pathfinder';
 const { goals } = pf;
 import { Vec3 } from 'vec3';
 import { raceTimeout } from './constants.js';
+import { markOwnPlacedBlock } from '../world_awareness.js';
 
 const FALLING_SUFFOCATION_BLOCKS = new Set(['sand', 'red_sand', 'gravel']);
 const SHOVEL_PREFERRED_BLOCKS = new Set(['sand', 'red_sand', 'gravel', 'dirt']);
@@ -186,6 +187,20 @@ export async function performUnstuckStep(ctx, {
 const WATER_FILL_BLOCKS = new Set(['dirt', 'cobblestone', 'cobbled_deepslate', 'netherrack', 'stone']);
 const WATER_TRAP_WINDOW_MS = 10 * 60000;
 
+export function isWaterKeepOutCell(bot, x, y, z, now = Date.now()) {
+  const list = bot?._waterKeepOut;
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const k = `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+  let anyLive = false;
+  for (const entry of list) {
+    if (entry.until <= now) continue;
+    anyLive = true;
+    if (entry.cells.has(k)) return true;
+  }
+  if (!anyLive) bot._waterKeepOut = [];
+  return false;
+}
+
 export async function recordWaterTrap(ctx, pos, now = Date.now()) {
   const bot = ctx?.bot;
   if (!bot || !pos) return null;
@@ -244,6 +259,7 @@ export async function recordWaterTrap(ctx, pos, now = Date.now()) {
           if (typeof bot.equip === 'function') await bot.equip(fillItem, 'hand');
           await bot.placeBlock(below, new Vec3(0, 1, 0));
           trap.filled = true;
+          markOwnPlacedBlock(bot, { x: trap.x, y: trap.y, z: trap.z });
           ctx.log?.(`🪣 Đã lấp hố nước kẹt lặp lại tại ${trap.x}, ${trap.y}, ${trap.z}`);
         } catch {}
       }
@@ -264,7 +280,9 @@ export async function handleHazards(ctx) {
   const oxygen = ctx.bot.oxygenLevel;
   const drowning = typeof oxygen === 'number' && oxygen <= 10;
 
-  if (drowning || entity.isInWater) {
+  const headWaterBlock = entity.isInWater ? ctx.bot.blockAt?.(offsetFloor(entity.position, 0, 1, 0)) : null;
+  const headSubmerged = Boolean(headWaterBlock && String(headWaterBlock.name ?? '').toLowerCase().includes('water'));
+  if (drowning || headSubmerged) {
     await recordWaterTrap(ctx, entity.position, now);
   }
 

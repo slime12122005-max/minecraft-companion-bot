@@ -272,6 +272,7 @@ export function createBotSession(config, { llm, memory, tasks, router, logger = 
     onInventoryAction: bridge.onInventoryAction,
     onGetNearby: bridge.getNearby,
     onGetOptions: bridge.getOptions,
+    onAct: bridge.onAct,
     getInbox: bridge.getInbox,
     onSay: bridge.onSay,
     onMacro: bridge.onMacro,

@@ -313,14 +313,6 @@ export function checkAutoReturnCondition(ctx, { busy = false, ownerEntity = null
   return { reason };
 }
 
-export async function checkAutoReturn(ctx, { busy = false } = {}) {
-  const cond = ctx.checkAutoReturnCondition({ busy });
-  if (!cond) return null;
-  const ok = await ctx.home.returnHome();
-  if (!ok) return null;
-  return { triggered: true, reason: cond.reason };
-}
-
 export function saveWaypoint(ctx, name, position) {
   if (!position) return null;
   const key = normalizeText(name);

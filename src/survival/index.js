@@ -1,6 +1,6 @@
 import { resolveCandidateNames } from './constants.js';
 import { bestFood, emergencyHeal, autoEat } from './nutrition.js';
-import { isOnFire, isInLava, isNether, handleHazards, escapeContactHazard, isContactHazardBlock, recordWaterTrap, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
+import { isOnFire, isInLava, isNether, handleHazards, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isWaterKeepOutCell, performUnstuckStep, clearUnstuckControls } from './hazard_reflex.js';
 import {
   ITEM_DESPAWN_MS,
   DEFAULT_MAX_DEATH_DISTANCE,
@@ -12,7 +12,6 @@ import {
   pickupNearbyItem,
   isSafePickupSpot,
   checkAutoReturnCondition,
-  checkAutoReturn,
   saveWaypoint,
   getWaypoint,
   listWaypoints,
@@ -34,7 +33,7 @@ import {
 } from './gather_tree.js';
 import { ensurePickaxe, gather, giveToOwner, countTargetItems } from './gather.js';
 
-export { resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isSafePickupSpot };
+export { resolveCandidateNames, isSafeSleepDimension, findSafeSleepBed, performUnstuckStep, clearUnstuckControls, escapeContactHazard, isContactHazardBlock, recordWaterTrap, isWaterKeepOutCell, isSafePickupSpot };
 
 export class SurvivalManager {
   constructor(bot, config = {}, { memory = null, home = null, crafting = null, log = () => {} } = {}) {
@@ -112,7 +111,6 @@ export class SurvivalManager {
   checkHealthAlerts(opts) { return checkHealthAlerts(this, opts); }
   pickupNearbyItem(opts) { return pickupNearbyItem(this, opts); }
   checkAutoReturnCondition(opts) { return checkAutoReturnCondition(this, opts); }
-  checkAutoReturn(opts) { return checkAutoReturn(this, opts); }
 
   ensurePickaxe(tier, signal) { return ensurePickaxe(this, tier, signal); }
   countMatchingItems(targetText) { return countTargetItems(this, targetText); }

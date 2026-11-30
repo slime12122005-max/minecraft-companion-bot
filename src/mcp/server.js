@@ -94,10 +94,20 @@ export const TOOLS = [
           type: 'string',
           minLength: 1,
           maxLength: 500,
-          description: 'Chuỗi lệnh gửi cho bot (tiếng Việt hoặc tiếng Anh).',
+          description: 'Chuỗi lệnh gửi cho bot (tiếng Việt hoặc tiếng Anh). Bỏ trống nếu dùng optionKey.',
+        },
+        optionKey: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 80,
+          description: 'Tùy chọn: key của option khả dụng (vd: gather_wood, breed_animals, enchant_gear) để chạy qua /api/act.',
+        },
+        expectedEpoch: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Tùy chọn (kèm optionKey): worldEpoch mong đợi để chống chạy nhầm sau khi bot chết hoặc đổi chiều.',
         },
       },
-      required: ['command'],
       additionalProperties: false,
     },
   },
@@ -551,8 +561,17 @@ export function createMcpHandler({
       }
 
       case 'mc_command': {
+        const optionKey = String(input.optionKey ?? '').trim();
+        if (optionKey) {
+          const actBody = { key: optionKey };
+          if (input.expectedEpoch != null) actBody.expectedEpoch = Number(input.expectedEpoch);
+          return await requestJson('/api/act', {
+            method: 'POST',
+            body: actBody,
+          });
+        }
         const command = String(input.command ?? '').trim();
-        if (!command) throw new Error('Thiếu tham số command');
+        if (!command) throw new Error('Thiếu tham số command hoặc optionKey');
         return await requestJson('/api/command', {
           method: 'POST',
           body: { command },

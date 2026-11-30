@@ -3,6 +3,12 @@ const { goals } = pf;
 import { Vec3 } from 'vec3';
 import { findSafeSleepBed, isSafeSleepDimension } from '../survival/index.js';
 import { isPiglinWatching, tameNearbyWolf } from '../world_awareness.js';
+import {
+  barterWithPiglins,
+  breedNearbyAnimals,
+  enchantEquippedOrCarried,
+  tradeWithNearbyVillager,
+} from '../coop_mechanics.js';
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -464,6 +470,122 @@ export async function handleBasicCommand(ctx, parsed, { username, reply, parentS
           done = true;
         }
       }, { errPrefix: 'Không thuần hóa được sói', onError: errorReply }, parentSignal, reply);
+      return true;
+    }
+
+    case 'breed_animals': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      let done = false;
+      say('Đang tìm cặp thú nuôi quanh đây để nhân giống.', { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'nhan_giong', reason: 'Lệnh nhân giống gia súc' }, async (signal) => {
+        try {
+          const res = await breedNearbyAnimals(bot, parsed.species, {
+            signal,
+            gotoFn: (pos, sig) => ctx.gotoSafe(new goals.GoalNear(pos.x, pos.y, pos.z, 2), sig),
+            log: ctx.logFor?.('survival') ?? (() => {}),
+          });
+          done = true;
+          if (res.ok) {
+            await say(`Đã cho 2 con ${res.species} ăn để nhân giống!`, { kind: 'final' });
+          } else {
+            await say('Chưa nhân giống được (cần 2 con trưởng thành gần đây và đủ 2 thức ăn phù hợp).', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không nhân giống được', onError: errorReply }, parentSignal, reply);
+      return true;
+    }
+
+    case 'barter_piglin': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      let done = false;
+      say('Đang tìm Piglin để đổi vàng lấy vật phẩm.', { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'barter_piglin', reason: 'Lệnh đổi đồ Piglin' }, async (signal) => {
+        try {
+          const res = await barterWithPiglins(bot, {
+            crafting: ctx.crafting,
+            signal,
+            gotoFn: (pos, sig) => ctx.gotoSafe(new goals.GoalNear(pos.x, pos.y, pos.z, 2), sig),
+            log: ctx.logFor?.('survival') ?? (() => {}),
+          });
+          done = true;
+          if (res.ok) {
+            state.lastIntentionalItemGainAt = Date.now();
+            await say(`Đã ném ${res.goldThrown} thỏi vàng đổi đồ với Piglin!`, { kind: 'final' });
+          } else {
+            const msgMap = {
+              NOT_IN_NETHER: 'Chỉ đổi đồ với Piglin được ở Nether thôi.',
+              NEED_GOLD_ARMOR: 'Chưa mặc giáp vàng và chưa đủ 5 vàng để làm giày vàng (tránh bị Piglin đánh).',
+              NO_GOLD_INGOTS: 'Hết thỏi vàng (gold_ingot) để ném rồi.',
+              NO_PIGLIN: 'Không thấy Piglin trưởng thành nào quanh đây.',
+            };
+            await say(msgMap[res.reason] ?? 'Chưa đổi đồ với Piglin được.', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không đổi đồ Piglin được', onError: errorReply }, parentSignal, reply);
+      return true;
+    }
+
+    case 'trade_villager': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      let done = false;
+      say('Đang kiểm tra giao dịch với dân làng quanh đây.', { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'trade_villager', reason: 'Lệnh giao dịch dân làng' }, async (signal) => {
+        try {
+          const res = await tradeWithNearbyVillager(bot, {
+            wantItem: parsed.target || null,
+            signal,
+            gotoFn: (pos, sig) => ctx.gotoSafe(new goals.GoalNear(pos.x, pos.y, pos.z, 2), sig),
+            log: ctx.logFor?.('survival') ?? (() => {}),
+          });
+          done = true;
+          if (res.ok) {
+            state.lastIntentionalItemGainAt = Date.now();
+            await say(`Đã giao dịch với dân làng (${res.kind}: nhận ${res.output}).`, { kind: 'final' });
+          } else {
+            await say('Không có dân làng gần đây hoặc chưa đủ ngọc lục bảo/đồ dư để trao đổi.', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không giao dịch được', onError: errorReply }, parentSignal, reply);
+      return true;
+    }
+
+    case 'enchant_gear': {
+      state.stayPut = false;
+      ctx.companion?.stopIdleMotion?.();
+      let done = false;
+      say('Đang tìm bàn phù phép để cường hóa trang bị.', { kind: 'start', isStale: () => done });
+      await ctx.runStepTask({ name: 'phu_phep', reason: 'Lệnh phù phép trang bị' }, async (signal) => {
+        try {
+          const res = await enchantEquippedOrCarried(bot, {
+            signal,
+            gotoFn: (pos, sig) => ctx.gotoSafe(new goals.GoalNear(pos.x, pos.y, pos.z, 2), sig),
+            log: ctx.logFor?.('survival') ?? (() => {}),
+          });
+          done = true;
+          if (res.ok) {
+            await say(`Đã phù phép xong ${res.item} (cấp #${res.tierIndex + 1})!`, { kind: 'final' });
+          } else {
+            const msgMap = {
+              LOW_XP_LEVEL: 'Cần ít nhất cấp kinh nghiệm 5 để phù phép.',
+              NO_LAPIS: 'Thiếu ngọc lưu ly (lapis_lazuli) để phù phép.',
+              NO_ENCHANTING_TABLE: 'Không thấy bàn phù phép gần đây.',
+              NO_ENCHANTABLE_ITEM: 'Không có kiếm/giáp/cung/cúp sắt trở lên nào chưa phù phép.',
+            };
+            await say(msgMap[res.reason] ?? 'Chưa phù phép được trang bị.', { kind: 'error' });
+          }
+        } finally {
+          done = true;
+        }
+      }, { errPrefix: 'Không phù phép được', onError: errorReply }, parentSignal, reply);
       return true;
     }
 

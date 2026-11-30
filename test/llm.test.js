@@ -5,7 +5,6 @@ import {
   LLMClient,
   COMBAT_QUESTIONS,
   SURVIVAL_REACTION_QUESTIONS,
-  plannerPrompt,
 } from '../src/llm.js';
 
 function mockJevResponseForQuestions(questions = {}) {
@@ -34,7 +33,6 @@ test('JevClient is aliased as LLMClient and reports availability from apiKey', (
   assert.equal(new JevClient({ apiKey: 'ts-key' }).isAvailable(), true);
   assert.ok(COMBAT_QUESTIONS && typeof COMBAT_QUESTIONS === 'object');
   assert.ok(SURVIVAL_REACTION_QUESTIONS && typeof SURVIVAL_REACTION_QUESTIONS === 'object');
-  assert.ok(plannerPrompt);
 });
 
 test('JevClient.ask calls TypeSafe System 1 endpoint and parses probability answers', async () => {
